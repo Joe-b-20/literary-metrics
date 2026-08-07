@@ -1,0 +1,106 @@
+/**
+ * Folio tokens — light (default) + dark via [data-theme="dark"].
+ * Charts read --chart-* so Recharts/custom SVG stay in sync with the toggle.
+ */
+:root,
+[data-theme='light'] {
+  --font-display: 'Newsreader', Georgia, serif;
+  --font-body: 'Manrope', ui-sans-serif, system-ui, sans-serif;
+
+  --bg: #e8ebf0;
+  --bg-elevated: #f4f6f8;
+  --ink: #161b22;
+  --ink-soft: #3a4450;
+  --muted: #6b7582;
+  --line: rgba(22, 27, 34, 0.12);
+  --line-strong: rgba(22, 27, 34, 0.22);
+  --accent: #1a6b63;
+  --accent-soft: rgba(26, 107, 99, 0.12);
+  --danger: #9b3b32;
+  --radius: 4px;
+  --radius-sm: 2px;
+
+  --chart-ink: #161b22;
+  --chart-ink-soft: #3a4450;
+  --chart-muted: #6b7582;
+  --chart-accent: #1a6b63;
+  --chart-paper: #f4f6f8;
+  --chart-grid: rgba(22, 27, 34, 0.08);
+  --chart-line: rgba(22, 27, 34, 0.12);
+  --chart-secondary: #7a6a45;
+  --chart-tertiary: #3d6a8a;
+  --chart-heatmap-low: #e8ebf0;
+  --chart-heatmap-mid: #6aa8a0;
+  --chart-heatmap-high: #1a6b63;
+
+  --body-wash-top: #f2f4f7;
+  --body-wash-bottom: #e2e6ec;
+  --body-grid: rgba(22, 27, 34, 0.035);
+  --header-bg: rgba(244, 246, 248, 0.82);
+  --grain-opacity: 0.045;
+
+  /* Legacy aliases */
+  --paper: var(--bg-elevated);
+  --paper-dim: var(--ink-soft);
+  --ink-2: var(--bg-elevated);
+  --ink-3: #dce1e8;
+  --color-bg: var(--bg);
+  --color-text: var(--ink);
+  --amber: var(--accent);
+  --amber-soft: var(--accent-soft);
+  --coral: var(--danger);
+  --shadow: none;
+}
+
+[data-theme='dark'] {
+  --bg: #0e1116;
+  --bg-elevated: #1a1f28;
+  --ink: #e8e2d6;
+  --ink-soft: #c9c2b4;
+  --muted: #8b93a0;
+  --line: rgba(232, 226, 214, 0.12);
+  --line-strong: rgba(232, 226, 214, 0.22);
+  --accent: #3d8b7a;
+  --accent-soft: rgba(61, 139, 122, 0.18);
+  --danger: #c45c4a;
+
+  --chart-ink: #e8e2d6;
+  --chart-ink-soft: #c9c2b4;
+  --chart-muted: #8b93a0;
+  --chart-accent: #3d8b7a;
+  --chart-paper: #1a1f28;
+  --chart-grid: rgba(232, 226, 214, 0.1);
+  --chart-line: rgba(232, 226, 214, 0.16);
+  --chart-secondary: #c4a35a;
+  --chart-tertiary: #6b8cae;
+  --chart-heatmap-low: #12151a;
+  --chart-heatmap-mid: #2a6b5e;
+  --chart-heatmap-high: #3d8b7a;
+
+  --body-wash-top: #0c0f14;
+  --body-wash-bottom: #0e1116;
+  --body-grid: rgba(232, 226, 214, 0.04);
+  --header-bg: rgba(14, 17, 22, 0.78);
+  --grain-opacity: 0.04;
+
+  --paper: var(--ink);
+  --paper-dim: var(--muted);
+  --ink-2: #1a1f28;
+  --ink-3: #242b36;
+  --color-bg: var(--bg);
+  --color-text: var(--ink);
+  --amber: #c4a35a;
+  --amber-soft: rgba(196, 163, 90, 0.16);
+  --coral: var(--danger);
+  --shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

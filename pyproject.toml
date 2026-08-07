@@ -1,0 +1,110 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "book-analyzer"
+version = "0.1.0"
+description = "Local-first EPUB structural and stylistic analysis instrument."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Book Analyzer Contributors" }]
+keywords = ["epub", "nlp", "literary-analysis", "local-first"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Information Analysis",
+  "Topic :: Text Processing :: Linguistic",
+]
+dependencies = [
+  "ebooklib>=0.18",
+  "beautifulsoup4>=4.12",
+  "lxml>=5.0",
+  "pandas>=2.2",
+  "pyarrow>=15.0",
+  "pydantic>=2.6",
+  "pyyaml>=6.0",
+  "typer>=0.12",
+  "rich>=13.7",
+  "jinja2>=3.1",
+  "numpy>=1.26",
+  "scipy>=1.12",
+  "networkx>=3.2",
+  "langdetect>=1.0.9",
+  "textstat>=0.7",
+  "vaderSentiment>=3.3",
+  # Reports (HTML figures) without ML stack
+  "plotly>=5.22",
+]
+
+[project.optional-dependencies]
+nlp = [
+  "torch>=2.2",
+  "transformers>=4.40",
+  "sentence-transformers>=3.0",
+  "bertopic>=0.16",
+  "spacy>=3.7",
+  "scikit-learn>=1.4",
+  "duckdb>=1.0",
+]
+# Alias for the heavy ML/NLP stack
+ml = [
+  "book-analyzer[nlp]",
+]
+dev = [
+  "pytest>=8.0",
+  "pytest-cov>=5.0",
+  "ruff>=0.4",
+  "mypy>=1.8",
+]
+all = [
+  "book-analyzer[nlp,dev]",
+]
+
+[project.scripts]
+book-analyzer = "book_analyzer.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/Joe-b-20/BAB"
+Documentation = "https://github.com/Joe-b-20/BAB#readme"
+Repository = "https://github.com/Joe-b-20/BAB"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["book_analyzer*"]
+
+[tool.setuptools.package-data]
+book_analyzer = [
+  "py.typed",
+  "reporting/templates/*.html",
+  "reporting/static/*.js",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = [
+  "ignore::DeprecationWarning",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["book_analyzer", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501", "B905"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = false

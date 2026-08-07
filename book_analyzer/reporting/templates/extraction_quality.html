@@ -1,0 +1,168 @@
+{% extends "base.html" %}
+{% block title %}Extraction quality — {{ title }}{% endblock %}
+{% block brand_href %}{{ book_report_href }}{% endblock %}
+{% block nav %}
+  <a href="{{ book_report_href }}">Book report</a>
+  <a href="#spine">Spine</a>
+  <a href="#samples">Samples</a>
+  <a href="#warnings">Warnings</a>
+{% endblock %}
+{% block content %}
+  <div class="hero">
+    <p class="eyebrow">Extraction quality audit</p>
+    <h1>{{ title }}</h1>
+    <p class="lede">
+      {{ summary }}
+      Silent extraction failure should be difficult: inspect spine order, boundaries, and begin/middle/end samples below.
+    </p>
+    <div class="meta-row">
+      <span class="pill">book id: {{ book_id }}</span>
+      {% set conf = (overall_confidence or '')|lower|string %}
+      <span class="pill {% if 'high' in conf %}ok{% elif 'low' in conf %}fail{% else %}warn{% endif %}">
+        confidence: {{ overall_confidence }}
+      </span>
+      <span class="pill">source docs: {{ n_source_documents }}</span>
+      {% if source_path %}<span class="pill">{{ source_path }}</span>{% endif %}
+    </div>
+  </div>
+
+  <section class="block" id="spine">
+    <h2>Spine order</h2>
+    {% if spine %}
+      <table class="data">
+        <thead><tr><th>#</th><th>Item</th></tr></thead>
+        <tbody>
+          {% for item in spine %}
+            <tr>
+              <td>{{ loop.index }}</td>
+              <td>
+                {% if item is mapping %}
+                  <code>{{ item.id or item.href or item.itemref or item }}</code>
+                  {% if item.title %} — {{ item.title }}{% endif %}
+                {% else %}
+                  <code>{{ item }}</code>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="unavailable">No spine records supplied.</p>
+    {% endif %}
+  </section>
+
+  <section class="block" id="navigation">
+    <h2>Navigation</h2>
+    {% if navigation %}
+      <pre style="white-space:pre-wrap;font-family:ui-monospace,monospace;font-size:0.85rem;background:rgba(255,255,255,0.35);border:1px solid var(--rule);padding:0.75rem;">{{ navigation | tojson(indent=2) }}</pre>
+    {% else %}
+      <p class="unavailable">No navigation document / NCX summary supplied.</p>
+    {% endif %}
+  </section>
+
+  <section class="block" id="boundaries">
+    <h2>Chapter-boundary decisions</h2>
+    {% if chapter_boundaries %}
+      <table class="data">
+        <thead><tr><th>Decision</th><th>Details</th></tr></thead>
+        <tbody>
+          {% for b in chapter_boundaries %}
+            <tr>
+              {% if b is mapping %}
+                <td><code>{{ b.chapter_id or b.id or loop.index }}</code></td>
+                <td>{{ b.reason or b.method or b.description or b }}</td>
+              {% else %}
+                <td colspan="2">{{ b }}</td>
+              {% endif %}
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="unavailable">No boundary decision log supplied.</p>
+    {% endif %}
+
+    <h3>Reconstructed sections</h3>
+    {% if reconstructed_sections %}
+      <p class="chart-note">{{ reconstructed_sections|length }} section record(s).</p>
+      <table class="data">
+        <thead><tr><th>Section</th><th>Notes</th></tr></thead>
+        <tbody>
+          {% for s in reconstructed_sections[:40] %}
+            <tr>
+              {% if s is mapping %}
+                <td><code>{{ s.section_id or s.id or loop.index }}</code></td>
+                <td>{{ s.title or s.label or s.kind or '' }} {% if s.n_chars %}· {{ s.n_chars }} chars{% endif %}</td>
+              {% else %}
+                <td colspan="2">{{ s }}</td>
+              {% endif %}
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="unavailable">No reconstructed section list supplied.</p>
+    {% endif %}
+  </section>
+
+  <section class="block" id="samples">
+    <h2>Begin / middle / end samples</h2>
+    {% for label, bucket in [("Beginning", samples.begin), ("Middle", samples.middle), ("End", samples.end)] %}
+      <h3>{{ label }}</h3>
+      {% if bucket %}
+        {% for sample in bucket %}
+          <div class="evidence">
+            {% if sample.passage_id %}<div><code>{{ sample.passage_id }}</code></div>{% endif %}
+            <div>{{ sample.text }}</div>
+          </div>
+        {% endfor %}
+      {% else %}
+        <p class="unavailable">No {{ label|lower }} sample provided.</p>
+      {% endif %}
+    {% endfor %}
+  </section>
+
+  <section class="block" id="checks">
+    <h2>Checks &amp; retained material</h2>
+    {% for key, value in checks.items() %}
+      <h3>{{ key.replace('_', ' ') }}</h3>
+      {% if value is iterable and value is not string and value is not mapping %}
+        {% if value %}
+          <ul class="clean">
+            {% for item in value %}
+              <li>{% if item is mapping %}{{ item | tojson }}{% else %}{{ item }}{% endif %}</li>
+            {% endfor %}
+          </ul>
+        {% else %}
+          <p class="chart-note">None recorded.</p>
+        {% endif %}
+      {% elif value is mapping %}
+        <pre style="white-space:pre-wrap;font-family:ui-monospace,monospace;font-size:0.85rem;background:rgba(255,255,255,0.35);border:1px solid var(--rule);padding:0.75rem;">{{ value | tojson(indent=2) }}</pre>
+      {% else %}
+        <p>{{ value }}</p>
+      {% endif %}
+    {% endfor %}
+  </section>
+
+  <section class="block" id="warnings">
+    <h2>Warnings</h2>
+    {% if warnings %}
+      <ul class="clean">
+        {% for w in warnings %}
+          <li class="pill warn" style="display:block;margin:0.35rem 0;">
+            {% if w is mapping %}{{ w.message or w | tojson }}{% else %}{{ w }}{% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p class="pill ok">No top-level warnings recorded.</p>
+    {% endif %}
+  </section>
+{% endblock %}
+{% block footer %}
+  <p><a href="{{ book_report_href }}">← Book report</a> · Extraction quality audit</p>
+{% endblock %}
+{% block scripts %}
+  {# No charts on this page #}
+{% endblock %}

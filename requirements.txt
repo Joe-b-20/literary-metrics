@@ -1,0 +1,39 @@
+# Runtime + optional stacks for Book Analyzer.
+# Prefer extras:
+#   pip install -e ".[dev]"           # core + tests/lint
+#   pip install -e ".[nlp,dev]"       # full ML stack + tests
+#   pip install -e ".[all]"           # nlp + dev
+
+# --- core (extract + mechanical + sentiment + reports) ---
+ebooklib>=0.18
+beautifulsoup4>=4.12
+lxml>=5.0
+pandas>=2.2
+pyarrow>=15.0
+pydantic>=2.6
+pyyaml>=6.0
+typer>=0.12
+rich>=13.7
+jinja2>=3.1
+numpy>=1.26
+scipy>=1.12
+networkx>=3.2
+langdetect>=1.0.9
+textstat>=0.7
+vaderSentiment>=3.3
+plotly>=5.22
+
+# --- nlp / ml (optional) ---
+torch>=2.2
+transformers>=4.40
+sentence-transformers>=3.0
+bertopic>=0.16
+spacy>=3.7
+scikit-learn>=1.4
+duckdb>=1.0
+
+# --- dev ---
+pytest>=8.0
+pytest-cov>=5.0
+ruff>=0.4
+mypy>=1.8

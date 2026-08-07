@@ -1,0 +1,109 @@
+# Book Analyzer default configuration.
+# CLI flags override these values. Paths are relative to the working directory.
+
+discovery:
+  input_dir: epub_books
+  recursive: true
+  patterns:
+    - "*.epub"
+    - "*.EPUB"
+  exclude_globs: []
+  # Keep false when alternate editions/formats of the same book are intentional
+  # test cases (full analysis of each; near-match outputs). Set true only to
+  # save compute by analyzing the first copy and skipping the rest.
+  skip_duplicate_content: false
+
+output:
+  dir: outputs
+  overwrite_reports: true
+
+device:
+  device: auto
+  # Defaults match AppConfig / CUDA-oriented device.default_batch_sizes.
+  # Raise these for large GPUs; lower them if you hit OOM on embeddings/emotions.
+  embedding_batch_size: 64
+  emotion_batch_size: 32
+  nlp_batch_size: 64
+  workers: 1
+  max_gpu_memory_fraction: 0.9
+
+models:
+  embedding: sentence-transformers/all-MiniLM-L6-v2
+  emotion: j-hartmann/emotion-english-distilroberta-base
+  spacy_model: en_core_web_sm
+  topic_backend: auto
+  prefer_multilingual_embeddings: false
+
+segmentation:
+  min_paragraph_chars: 1
+  min_sentence_chars: 1
+  merge_hyphenation: true
+  keep_front_matter: true
+  keep_back_matter: true
+  scene_break_markers:
+    - "***"
+    - "* * *"
+    - "---"
+    - "—"
+    - "___"
+
+topics:
+  min_topic_size: 10
+  n_topics: null
+  min_documents: 20
+  short_book_threshold_sentences: 40
+  short_chapter_threshold_sentences: 5
+  outlier_probability_threshold: 0.3
+  calculate_probabilities: true
+  top_n_words: 10
+
+smoothing:
+  enable: true
+  window: 5
+  emotion_window: 11
+  pacing_window: 7
+
+report:
+  generate_html: true
+  generate_written: true
+  generate_figures: true
+  include_plotlyjs: directory
+  max_evidence_passages: 12
+  llm_enabled: false
+  llm_model: null
+
+cache:
+  enabled: true
+  resume_by_default: false
+  invalidate_on_model_change: true
+  invalidate_on_config_change: true
+
+logging:
+  level: INFO
+  json_logs: false
+  progress_every: 1
+
+analyses:
+  mechanical: true
+  lexical: true
+  pos_syntax: true
+  readability: true
+  sentiment: true
+  emotions: true
+  embeddings: true
+  topics: true
+  entities: true
+  dialogue: true
+  pacing: true
+  structural_rhythm: true
+  change_points: true
+  motifs: true
+  fingerprint: true
+  cognitive_texture: true
+  corpus_compare: true
+  catalog: true
+
+seeds:
+  global_seed: 42
+
+schema_version: "1.0.0"

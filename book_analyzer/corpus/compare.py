@@ -1,0 +1,736 @@
+"""Cross-book corpus comparison.
+
+Compares books along semantic, stylistic, topic, emotional-arc, pacing, and
+lexical axes. All resemblance statements include an explicit resemblance type
+and account for length differences. Embedding proximity is never presented as
+a complete literary judgment.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+ResemblanceType = Literal[
+    "semantic",
+    "stylistic",
+    "topic",
+    "emotional_arc",
+    "pacing",
+    "lexical",
+    "composite",
+]
+
+_SKLEARN = True
+try:
+    from sklearn.cluster import AgglomerativeClustering
+    from sklearn.metrics.pairwise import cosine_similarity as sk_cosine
+    from sklearn.preprocessing import StandardScaler
+except ImportError:  # pragma: no cover
+    _SKLEARN = False
+    sk_cosine = None  # type: ignore[assignment]
+    AgglomerativeClustering = None  # type: ignore[misc, assignment]
+    StandardScaler = None  # type: ignore[misc, assignment]
+
+
+@dataclass
+class BookFeatures:
+    """Length-aware feature bundle for one book."""
+
+    book_id: str
+    n_words: int = 0
+    n_sentences: int = 0
+    embedding: np.ndarray | None = None
+    fingerprint: np.ndarray | None = None  # stylistic vector
+    topic_histogram: np.ndarray | None = None
+    emotion_arc: np.ndarray | None = None  # sequence, will be resampled
+    pacing_arc: np.ndarray | None = None
+    lexical_vector: np.ndarray | None = None  # e.g. function-word / POS shares
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def length_weight(self, other: BookFeatures) -> float:
+        """Down-weight comparisons between very different lengths."""
+        a = max(self.n_words, 1)
+        b = max(other.n_words, 1)
+        ratio = min(a, b) / max(a, b)
+        # Soft floor so short vs long still contributes a little.
+        return float(0.25 + 0.75 * ratio)
+
+
+@dataclass
+class PairComparison:
+    book_a: str
+    book_b: str
+    resemblance_type: ResemblanceType
+    score: float
+    length_weight: float
+    weighted_score: float
+    explanation: str
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "book_a": self.book_a,
+            "book_b": self.book_b,
+            "resemblance_type": self.resemblance_type,
+            "score": self.score,
+            "length_weight": self.length_weight,
+            "weighted_score": self.weighted_score,
+            "explanation": self.explanation,
+            "details": (
+                json.dumps(self.details, ensure_ascii=False, default=str)
+                if self.details
+                else None
+            ),
+            "caveat": (
+                "Scores measure the named resemblance type only; "
+                "embedding proximity is not a complete literary judgment."
+            ),
+        }
+
+
+@dataclass
+class CorpusComparisonResult:
+    comparisons: pd.DataFrame
+    similarity_matrices: dict[str, pd.DataFrame]
+    clusters: pd.DataFrame
+    nearest_neighbors: pd.DataFrame
+    outliers: pd.DataFrame
+    distinguishing_features: pd.DataFrame
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_meta(self) -> dict[str, Any]:
+        return {
+            "n_books": self.meta.get("n_books"),
+            "resemblance_types": list(self.similarity_matrices.keys()),
+            **self.meta,
+        }
+
+
+def compare_corpus(
+    book_profiles: Sequence[BookFeatures | Mapping[str, Any]],
+    *,
+    n_clusters: int | None = None,
+    top_k_neighbors: int = 5,
+    outlier_z: float = 2.0,
+    as_result: bool = False,
+) -> dict[str, Any] | CorpusComparisonResult:
+    """Compare books on semantic/stylistic/topic/emotional-arc/pacing/lexical axes.
+
+    Accepts ``BookFeatures`` instances or book profile dicts (as produced by the
+    pipeline). Returns a dict with DataFrames for persistence; pass
+    ``as_result=True`` for the dataclass form.
+    """
+    book_list = [_coerce_book(b) for b in book_profiles]
+    ids = [b.book_id for b in book_list]
+    n = len(book_list)
+    empty_meta = {
+        "n_books": 0,
+        "interpretation": (
+            "Each resemblance_type names the measurement axis. "
+            "Do not treat composite or semantic scores as overall literary sameness."
+        ),
+    }
+    if n == 0:
+        empty = {
+            "comparisons": pd.DataFrame(),
+            "similarity": {},
+            "similarity_matrices": {},
+            "clusters": pd.DataFrame(),
+            "nearest_neighbors": pd.DataFrame(),
+            "outliers": pd.DataFrame(),
+            "distinguishing_features": pd.DataFrame(),
+            "fingerprints": pd.DataFrame(),
+            "patterns": {},
+            "meta": empty_meta,
+        }
+        if as_result:
+            return CorpusComparisonResult(
+                comparisons=empty["comparisons"],
+                similarity_matrices={},
+                clusters=empty["clusters"],
+                nearest_neighbors=empty["nearest_neighbors"],
+                outliers=empty["outliers"],
+                distinguishing_features=empty["distinguishing_features"],
+                meta=empty_meta,
+            )
+        return empty
+
+    matrices: dict[str, pd.DataFrame] = {}
+    pair_rows: list[dict[str, Any]] = []
+
+    axes: list[tuple[ResemblanceType, str]] = [
+        ("semantic", "embedding"),
+        ("stylistic", "fingerprint"),
+        ("topic", "topic_histogram"),
+        ("emotional_arc", "emotion_arc"),
+        ("pacing", "pacing_arc"),
+        ("lexical", "lexical_vector"),
+    ]
+
+    for resemblance, attr in axes:
+        mat = _similarity_matrix(book_list, attr, resemblance)
+        matrices[resemblance] = mat
+        pair_rows.extend(_pairs_from_matrix(mat, resemblance, book_list))
+
+    composite = _composite_matrix(matrices, ids)
+    matrices["composite"] = composite
+    pair_rows.extend(_pairs_from_matrix(composite, "composite", book_list))
+
+    comparisons = pd.DataFrame(pair_rows)
+    clusters = _cluster_books(composite, ids, n_clusters=n_clusters)
+    neighbors = _nearest_neighbors(composite, ids, top_k=top_k_neighbors)
+    outliers = _corpus_outliers(composite, ids, book_list, z_threshold=outlier_z)
+    distinguishing = _distinguishing_features(book_list)
+    fingerprints = _fingerprint_table(book_list)
+
+    meta = {
+        "n_books": n,
+        "sklearn": _SKLEARN,
+        "interpretation": (
+            "Each resemblance_type names the measurement axis. "
+            "Do not treat composite or semantic scores as overall literary sameness."
+        ),
+        "length_aware": True,
+    }
+    result = CorpusComparisonResult(
+        comparisons=comparisons,
+        similarity_matrices=matrices,
+        clusters=clusters,
+        nearest_neighbors=neighbors,
+        outliers=outliers,
+        distinguishing_features=distinguishing,
+        meta=meta,
+    )
+    if as_result:
+        return result
+    return {
+        "comparisons": comparisons,
+        "similarity": {k: v.to_dict() for k, v in matrices.items()},
+        "similarity_matrices": matrices,
+        "clusters": clusters,
+        "nearest_neighbors": neighbors,
+        "outliers": outliers,
+        "distinguishing_features": distinguishing,
+        "fingerprints": fingerprints,
+        "patterns": {
+            "n_clusters": int(clusters["cluster"].nunique()) if not clusters.empty and "cluster" in clusters.columns else 0,
+            "n_outliers": int(len(outliers)),
+        },
+        "meta": meta,
+    }
+
+
+def _coerce_scalar_number(value: Any, default: int = 0) -> int:
+    """Best-effort int for profile fields that may be MetadataValue dicts."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, Mapping):
+        for key in ("normalized", "original", "value"):
+            if key in value and value[key] not in (None, ""):
+                return _coerce_scalar_number(value[key], default=default)
+        return default
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_book(obj: BookFeatures | Mapping[str, Any]) -> BookFeatures:
+    if isinstance(obj, BookFeatures):
+        return obj
+    if not isinstance(obj, Mapping):
+        raise TypeError(f"Expected BookFeatures or dict, got {type(obj)}")
+    book_id = str(obj.get("book_id") or obj.get("id") or "unknown")
+    meta = obj.get("metadata") if isinstance(obj.get("metadata"), Mapping) else {}
+    # Prefer explicit 0 over falling through via ``or`` (0 is falsy).
+    n_words = obj.get("n_words")
+    if n_words is None:
+        n_words = meta.get("n_words")
+    n_words = _coerce_scalar_number(n_words, default=0)
+    n_sentences = obj.get("n_sentences")
+    if n_sentences is None:
+        n_sentences = meta.get("n_sentences")
+    n_sentences = _coerce_scalar_number(n_sentences, default=0)
+
+    emb = obj.get("book_embedding") or obj.get("embedding")
+    fp = obj.get("fingerprint") or obj.get("stylistic_fingerprint")
+    fp_vec = None
+    if isinstance(fp, Mapping):
+        vec = fp.get("vector")
+        if isinstance(vec, Mapping) and "values" in vec:
+            fp_vec = vec["values"]
+        elif isinstance(vec, (list, np.ndarray)):
+            fp_vec = vec
+        elif "dimensions" in fp:
+            dims = fp["dimensions"]
+            if isinstance(dims, list):
+                fp_vec = dims  # _as_1d unwraps {value: ...} records
+            elif isinstance(dims, Mapping):
+                fp_vec = dims
+        else:
+            # Flat mapping of dimension → number / {value: ...}
+            numericish = {
+                k: v
+                for k, v in fp.items()
+                if k not in {"meta", "documentation", "available", "n_words"}
+            }
+            if numericish:
+                fp_vec = numericish
+    elif isinstance(fp, (list, np.ndarray)):
+        fp_vec = fp
+
+    topic = obj.get("topic_histogram") or obj.get("topic_shares")
+    emotion_arc = obj.get("emotion_arc") or obj.get("emotional_arc")
+    pacing_arc = obj.get("pacing_arc")
+    arcs = obj.get("arcs")
+    if isinstance(arcs, Mapping):
+        if emotion_arc is None and "emotion" in arcs:
+            emotion_arc = arcs["emotion"]
+        if emotion_arc is None and "emotion_intensity" in arcs:
+            emotion_arc = arcs["emotion_intensity"]
+        if pacing_arc is None and "pacing" in arcs:
+            pacing_arc = arcs["pacing"]
+    lexical = obj.get("lexical_vector") or obj.get("lexical")
+
+    return book_features_from_artifacts(
+        book_id,
+        embedding=emb,
+        fingerprint=fp_vec,
+        topic_shares=topic,
+        emotion_series=list(emotion_arc) if emotion_arc is not None else None,
+        pacing_series=list(pacing_arc) if pacing_arc is not None else None,
+        lexical=list(lexical.values()) if isinstance(lexical, Mapping) else lexical,
+        n_words=n_words,
+        n_sentences=n_sentences,
+    )
+
+
+def _fingerprint_table(books: Sequence[BookFeatures]) -> pd.DataFrame:
+    rows: list[dict[str, Any]] = []
+    for b in books:
+        row: dict[str, Any] = {"book_id": b.book_id, "n_words": b.n_words, "n_sentences": b.n_sentences}
+        if b.fingerprint is not None:
+            for i, v in enumerate(np.asarray(b.fingerprint, dtype=float).ravel()):
+                row[f"fp_{i}"] = float(v)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def book_features_from_artifacts(
+    book_id: str,
+    *,
+    embedding: np.ndarray | None = None,
+    fingerprint: Mapping[str, float] | np.ndarray | None = None,
+    topic_shares: Mapping[int, float] | np.ndarray | None = None,
+    emotion_series: Sequence[float] | None = None,
+    pacing_series: Sequence[float] | None = None,
+    lexical: Mapping[str, float] | np.ndarray | None = None,
+    n_words: int = 0,
+    n_sentences: int = 0,
+) -> BookFeatures:
+    """Convenience constructor normalizing heterogeneous artifact inputs."""
+    return BookFeatures(
+        book_id=book_id,
+        n_words=n_words,
+        n_sentences=n_sentences,
+        embedding=_as_1d(embedding),
+        fingerprint=_as_1d(fingerprint),
+        topic_histogram=_as_1d(topic_shares),
+        emotion_arc=_as_1d(emotion_series),
+        pacing_arc=_as_1d(pacing_series),
+        lexical_vector=_as_1d(lexical),
+    )
+
+
+# ---------------------------------------------------------------- internals --
+
+
+def _similarity_matrix(
+    books: Sequence[BookFeatures],
+    attr: str,
+    resemblance: ResemblanceType,
+) -> pd.DataFrame:
+    ids = [b.book_id for b in books]
+    n = len(books)
+    mat = np.eye(n, dtype=np.float64)
+    vectors = []
+    valid = []
+    for b in books:
+        vec = getattr(b, attr)
+        if vec is None or (isinstance(vec, np.ndarray) and vec.size == 0):
+            vectors.append(None)
+            valid.append(False)
+        else:
+            # Resample arcs to fixed length for comparison.
+            if attr in {"emotion_arc", "pacing_arc"}:
+                vectors.append(_resample_series(np.asarray(vec, dtype=np.float64), 50))
+            else:
+                vectors.append(np.asarray(vec, dtype=np.float64).ravel())
+            valid.append(True)
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if not (valid[i] and valid[j]):
+                score = float("nan")
+            elif resemblance in {"emotional_arc", "pacing"}:
+                score = _arc_similarity(vectors[i], vectors[j])  # type: ignore[arg-type]
+            elif resemblance == "topic":
+                score = _histogram_similarity(vectors[i], vectors[j])  # type: ignore[arg-type]
+            else:
+                score = _cosine(vectors[i], vectors[j])  # type: ignore[arg-type]
+            lw = books[i].length_weight(books[j])
+            # Preserve NaN when either book lacks this axis so composite /
+            # neighbor logic can average *available* axes only. Storing 0.0
+            # here previously made missing axes look like total dissimilarity
+            # and dragged composites toward zero.
+            weighted = score * lw if score == score else float("nan")
+            mat[i, j] = mat[j, i] = weighted
+
+    return pd.DataFrame(mat, index=ids, columns=ids)
+
+
+def _pairs_from_matrix(
+    mat: pd.DataFrame,
+    resemblance: ResemblanceType,
+    books: Sequence[BookFeatures],
+) -> list[dict[str, Any]]:
+    by_id = {b.book_id: b for b in books}
+    rows: list[dict[str, Any]] = []
+    ids = list(mat.index)
+    for i, a in enumerate(ids):
+        for b in ids[i + 1 :]:
+            score = float(mat.loc[a, b])
+            if score != score:  # NaN — axis unavailable for this pair
+                continue
+            lw = by_id[a].length_weight(by_id[b])
+            raw = score / lw if lw > 1e-12 else score
+            rows.append(
+                PairComparison(
+                    book_a=a,
+                    book_b=b,
+                    resemblance_type=resemblance,
+                    score=float(raw) if raw == raw else float("nan"),
+                    length_weight=lw,
+                    weighted_score=score,
+                    explanation=_explain(resemblance, score, lw),
+                ).to_dict()
+            )
+    return rows
+
+
+def _explain(resemblance: ResemblanceType, score: float, lw: float) -> str:
+    axis = {
+        "semantic": "mean book embedding cosine similarity (not identical meaning)",
+        "stylistic": "stylistic fingerprint vector similarity",
+        "topic": "topic-histogram overlap",
+        "emotional_arc": "resampled emotion trajectory similarity",
+        "pacing": "resampled pacing trajectory similarity",
+        "lexical": "lexical / function-word profile similarity",
+        "composite": "mean of available resemblance axes",
+    }[resemblance]
+    return (
+        f"Resemblance type: {resemblance}. Measured via {axis}. "
+        f"Length weight={lw:.3f} applied because book lengths differ. "
+        f"Weighted score={score:.3f}."
+    )
+
+
+def _composite_matrix(
+    matrices: Mapping[str, pd.DataFrame],
+    ids: Sequence[str],
+) -> pd.DataFrame:
+    n = len(ids)
+    acc = np.zeros((n, n), dtype=np.float64)
+    counts = np.zeros((n, n), dtype=np.float64)
+    for name, mat in matrices.items():
+        if name == "composite":
+            continue
+        arr = mat.reindex(index=list(ids), columns=list(ids)).to_numpy(dtype=np.float64)
+        mask = ~np.isnan(arr)
+        acc = np.where(mask, acc + np.nan_to_num(arr, nan=0.0), acc)
+        counts = np.where(mask, counts + 1.0, counts)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = np.divide(acc, counts, out=np.zeros_like(acc), where=counts > 0)
+    np.fill_diagonal(mean, 1.0)
+    return pd.DataFrame(mean, index=list(ids), columns=list(ids))
+
+
+def _cluster_books(
+    similarity: pd.DataFrame,
+    ids: Sequence[str],
+    *,
+    n_clusters: int | None,
+) -> pd.DataFrame:
+    n = len(ids)
+    if n < 2 or not _SKLEARN:
+        return pd.DataFrame({"book_id": list(ids), "cluster": [0] * n})
+    # Convert similarity to distance. Treat missing (NaN) similarity as
+    # maximal distance so agglomerative clustering still receives a finite matrix.
+    sim = similarity.to_numpy(dtype=np.float64)
+    sim = np.nan_to_num(sim, nan=0.0)
+    dist = np.clip(1.0 - sim, 0.0, None)
+    np.fill_diagonal(dist, 0.0)
+    k = n_clusters or max(2, min(5, n // 2 or 1))
+    k = max(1, min(k, n))
+    try:
+        model = AgglomerativeClustering(
+            n_clusters=k,
+            metric="precomputed",
+            linkage="average",
+        )
+        labels = model.fit_predict(dist)
+    except TypeError:
+        # Older sklearn uses affinity=
+        model = AgglomerativeClustering(
+            n_clusters=k,
+            affinity="precomputed",
+            linkage="average",
+        )
+        labels = model.fit_predict(dist)
+    return pd.DataFrame({"book_id": list(ids), "cluster": [int(x) for x in labels]})
+
+
+def _nearest_neighbors(
+    similarity: pd.DataFrame,
+    ids: Sequence[str],
+    *,
+    top_k: int,
+) -> pd.DataFrame:
+    rows: list[dict[str, Any]] = []
+    for a in ids:
+        scores = (
+            similarity.loc[a]
+            .drop(labels=[a], errors="ignore")
+            .dropna()
+            .sort_values(ascending=False)
+        )
+        for rank, (b, score) in enumerate(scores.head(top_k).items(), start=1):
+            rows.append(
+                {
+                    "book_id": a,
+                    "neighbor_book_id": b,
+                    "rank": rank,
+                    "composite_similarity": float(score),
+                    "resemblance_type": "composite",
+                    "explanation": (
+                        f"Nearest neighbor by composite resemblance "
+                        f"(mean of available axes), score={float(score):.3f}."
+                    ),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _corpus_outliers(
+    similarity: pd.DataFrame,
+    ids: Sequence[str],
+    books: Sequence[BookFeatures],
+    *,
+    z_threshold: float,
+) -> pd.DataFrame:
+    # Mean similarity to others; low = outlier.
+    means = []
+    for a in ids:
+        others = similarity.loc[a].drop(labels=[a], errors="ignore").dropna()
+        means.append(float(others.mean()) if len(others) else 1.0)
+    arr = np.asarray(means, dtype=np.float64)
+    mu = float(arr.mean()) if arr.size else 0.0
+    sd = float(arr.std()) if arr.size else 1.0
+    sd = sd if sd > 1e-12 else 1.0
+    rows = []
+    by_id = {b.book_id: b for b in books}
+    for book_id, m in zip(ids, means):
+        z = (m - mu) / sd
+        if z <= -z_threshold:
+            rows.append(
+                {
+                    "book_id": book_id,
+                    "mean_composite_similarity": m,
+                    "z_score": float(z),
+                    "n_words": by_id[book_id].n_words,
+                    "kind": "corpus_outlier",
+                    "explanation": (
+                        "Low mean composite similarity to other books "
+                        "(measurement, not a quality judgment)."
+                    ),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _distinguishing_features(books: Sequence[BookFeatures]) -> pd.DataFrame:
+    """Highlight per-book features that deviate from the corpus mean fingerprint."""
+    rows: list[dict[str, Any]] = []
+    fps = [(b.book_id, b.fingerprint) for b in books if b.fingerprint is not None]
+    if len(fps) < 2:
+        # Fall back to length extremes.
+        if books:
+            lengths = sorted(books, key=lambda b: b.n_words)
+            rows.append(
+                {
+                    "book_id": lengths[0].book_id,
+                    "feature": "n_words",
+                    "value": lengths[0].n_words,
+                    "z_score": None,
+                    "explanation": "Shortest book by word count in this corpus sample.",
+                }
+            )
+            if lengths[-1].book_id != lengths[0].book_id:
+                rows.append(
+                    {
+                        "book_id": lengths[-1].book_id,
+                        "feature": "n_words",
+                        "value": lengths[-1].n_words,
+                        "z_score": None,
+                        "explanation": "Longest book by word count in this corpus sample.",
+                    }
+                )
+        return pd.DataFrame(rows)
+
+    # Align fingerprint dims by padding.
+    dim = max(v.size for _, v in fps)
+    mat = np.zeros((len(fps), dim), dtype=np.float64)
+    ids = []
+    for i, (bid, vec) in enumerate(fps):
+        ids.append(bid)
+        v = np.asarray(vec, dtype=np.float64).ravel()
+        mat[i, : v.size] = v
+    mu = mat.mean(axis=0)
+    sd = mat.std(axis=0)
+    sd = np.where(sd < 1e-12, 1.0, sd)
+    z = (mat - mu) / sd
+    for i, bid in enumerate(ids):
+        j = int(np.argmax(np.abs(z[i])))
+        rows.append(
+            {
+                "book_id": bid,
+                "feature": f"fingerprint_dim_{j}",
+                "value": float(mat[i, j]),
+                "z_score": float(z[i, j]),
+                "explanation": (
+                    f"Fingerprint dimension {j} is the strongest deviation "
+                    f"from the corpus mean (z={float(z[i, j]):.2f})."
+                ),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _cosine(a: np.ndarray, b: np.ndarray) -> float:
+    # Pad to common length.
+    n = max(a.size, b.size)
+    aa = np.zeros(n)
+    bb = np.zeros(n)
+    aa[: a.size] = a
+    bb[: b.size] = b
+    na = np.linalg.norm(aa)
+    nb = np.linalg.norm(bb)
+    if na < 1e-12 or nb < 1e-12:
+        return 0.0
+    return float(np.dot(aa, bb) / (na * nb))
+
+
+def _histogram_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """Bhattacharyya coefficient on non-negative histograms."""
+    n = max(a.size, b.size)
+    aa = np.zeros(n)
+    bb = np.zeros(n)
+    aa[: a.size] = np.clip(a, 0, None)
+    bb[: b.size] = np.clip(b, 0, None)
+    if aa.sum() > 0:
+        aa = aa / aa.sum()
+    if bb.sum() > 0:
+        bb = bb / bb.sum()
+    return float(np.sum(np.sqrt(aa * bb)))
+
+
+def _arc_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """Pearson correlation mapped to [0, 1], plus cosine blend."""
+    if a.size != b.size:
+        m = min(a.size, b.size)
+        a = a[:m]
+        b = b[:m]
+    if a.size < 2:
+        return _cosine(a, b)
+    a0 = a - a.mean()
+    b0 = b - b.mean()
+    denom = float(np.linalg.norm(a0) * np.linalg.norm(b0))
+    corr = float(np.dot(a0, b0) / denom) if denom > 1e-12 else 0.0
+    corr01 = 0.5 * (corr + 1.0)
+    cos = _cosine(a, b)
+    return float(0.5 * corr01 + 0.5 * cos)
+
+
+def _resample_series(arr: np.ndarray, length: int) -> np.ndarray:
+    arr = np.asarray(arr, dtype=np.float64).ravel()
+    if arr.size == 0:
+        return np.zeros(length)
+    if arr.size == length:
+        return arr
+    x_old = np.linspace(0.0, 1.0, arr.size)
+    x_new = np.linspace(0.0, 1.0, length)
+    return np.interp(x_new, x_old, arr)
+
+
+def _numeric_or_none(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, Mapping):
+        for key in ("value", "scaled_sqrt", "normalized", "original"):
+            if key in value and value[key] not in (None, ""):
+                return _numeric_or_none(value[key])
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num != num:  # NaN
+        return None
+    return num
+
+
+def _as_1d(value: Any) -> np.ndarray | None:
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        # Stable order by key; unwrap MetadataValue / {value: ...} cells.
+        keys = sorted(value.keys(), key=lambda k: str(k))
+        nums = [_numeric_or_none(value[k]) for k in keys]
+        nums = [n for n in nums if n is not None]
+        if not nums:
+            return None
+        return np.asarray(nums, dtype=np.float64)
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, np.ndarray)):
+        nums: list[float] = []
+        for item in value:
+            if isinstance(item, Mapping):
+                num = _numeric_or_none(
+                    item.get("value")
+                    if item.get("value") is not None
+                    else item.get("scaled_sqrt")
+                    if item.get("scaled_sqrt") is not None
+                    else item.get("normalized")
+                )
+            else:
+                num = _numeric_or_none(item)
+            if num is not None:
+                nums.append(num)
+        if not nums:
+            return None
+        return np.asarray(nums, dtype=np.float64)
+    try:
+        arr = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if arr.size == 0:
+        return None
+    return arr.ravel()

@@ -1,0 +1,231 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} — Book Analyzer{% endblock %}
+{% block brand_href %}#index{% endblock %}
+{% block nav %}
+  <a href="#index">Books</a>
+  <a href="#pairs">Closest pairs</a>
+  <a href="#neighbors">Neighbors</a>
+  <a href="#clusters">Groups</a>
+  <a href="#charts">Charts</a>
+{% endblock %}
+{% block plotly_paths %}
+candidates = ["./assets/plotly.min.js"];
+{% endblock %}
+{% block content %}
+  <div class="hero">
+    <p class="eyebrow">Collection overview</p>
+    <h1>{{ title }}</h1>
+    <p class="lede">
+      A readable map of how the analyzed books relate — by length, style, topics,
+      pacing, and emotional shape. Open any title for the full per-book report.
+    </p>
+    <div class="meta-row">
+      <span class="pill">{{ summary.n_books }} books</span>
+      {% if summary.total_words_display %}
+        <span class="pill">{{ summary.total_words_display }} words total</span>
+      {% endif %}
+      {% if summary.n_clusters %}
+        <span class="pill">{{ summary.n_clusters }} similarity groups</span>
+      {% endif %}
+      {% if summary.n_outliers %}
+        <span class="pill warn">{{ summary.n_outliers }} standouts</span>
+      {% endif %}
+    </div>
+    <p class="chart-note" style="margin-top:1rem;">{{ generated_note }}</p>
+  </div>
+
+  <section class="block" id="status">
+    <h2>At a glance</h2>
+    <div class="grid-2">
+      {% for fig in figures %}
+        {% if fig.id in ["status_breakdown", "book_lengths"] %}
+          <div>
+            <h3>{{ fig.title }}</h3>
+            <div class="chart">
+              <div class="plotly-target" data-plotly-spec='{{ fig.figure_json | tojson }}'></div>
+            </div>
+          </div>
+        {% endif %}
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="block" id="index">
+    <h2>Book index</h2>
+    <p class="chart-note">Search by title, author, or language. Word counts are approximate from the extracted text.</p>
+    <input id="book-search" class="search" type="search" placeholder="Filter by title, author, language…" />
+    <table class="data" id="book-table">
+      <thead>
+        <tr>
+          <th>Title</th>
+          <th>Author</th>
+          <th>Language</th>
+          <th>Words</th>
+          <th>Chapters</th>
+          <th>Open</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for b in books %}
+        <tr data-search="{{ b.search_blob }}">
+          <td>
+            <a href="{{ b.href }}"><strong>{{ b.title }}</strong></a>
+          </td>
+          <td>{{ b.author }}</td>
+          <td>{{ b.language or '—' }}</td>
+          <td>{{ b.n_words_display }}</td>
+          <td>{{ b.n_chapters_display }}</td>
+          <td>
+            <a href="{{ b.href }}">report</a>
+            · <a href="{{ b.quality_href }}">extraction</a>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="unavailable">No books in the collection yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="block" id="pairs">
+    <h2>Closest book pairs</h2>
+    <p class="chart-note">
+      Highest overall resemblance scores in the collection. A score near 1.00 means the
+      measured patterns align closely; it does not mean the plots are the same.
+    </p>
+    {% if notable_pairs %}
+      <table class="data">
+        <thead>
+          <tr>
+            <th>Book</th>
+            <th>Closest to</th>
+            <th>Score</th>
+            <th>What this measures</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for pair in notable_pairs %}
+            <tr>
+              <td><a href="{{ pair.book_a_href }}">{{ pair.book_a_title }}</a></td>
+              <td><a href="{{ pair.book_b_href }}">{{ pair.book_b_title }}</a></td>
+              <td><strong>{{ pair.score_pct }}</strong> <span class="chart-note">({{ pair.score_display }})</span></td>
+              <td>{{ pair.kind }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="unavailable">No pair comparisons were available yet.</p>
+    {% endif %}
+
+    {% if resemblance_guide %}
+      <h3>How resemblance is measured</h3>
+      <ul class="clean">
+        {% for item in resemblance_guide %}
+          <li><strong>{{ item.key }}</strong> — {{ item.label }}</li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+  </section>
+
+  <section class="block" id="neighbors">
+    <h2>Nearest neighbors</h2>
+    <p class="chart-note">For each book, the few other titles that look most similar on the overall score.</p>
+    {% if nearest_neighbors %}
+      {% for card in nearest_neighbors %}
+        <div style="margin: 1.25rem 0 1.75rem; padding-bottom: 1rem; border-bottom: 1px solid var(--rule);">
+          <h3 style="margin-bottom:0.35rem;"><a href="{{ card.href }}">{{ card.title }}</a></h3>
+          <ol class="clean">
+            {% for nb in card.neighbors %}
+              <li>
+                <a href="{{ nb.neighbor_href }}">{{ nb.neighbor_title }}</a>
+                — {{ nb.score_pct }} overall
+                <div class="chart-note">{{ nb.explanation }}</div>
+              </li>
+            {% endfor %}
+          </ol>
+        </div>
+      {% endfor %}
+    {% else %}
+      <p class="unavailable">No nearest-neighbor results yet.</p>
+    {% endif %}
+  </section>
+
+  <section class="block" id="clusters">
+    <h2>Similarity groups</h2>
+    <p class="chart-note">Books clustered together because several measured dimensions lined up.</p>
+    {% if clusters %}
+      {% for cl in clusters %}
+        <div style="margin: 1rem 0 1.5rem;">
+          <h3>{{ cl.label }} <span class="pill">{{ cl.n_members }} books</span></h3>
+          <p class="chart-note">{{ cl.summary }}</p>
+          <p>
+            {% for m in cl.members %}
+              <a href="{{ m.href }}">{{ m.title }}</a>{% if not loop.last %} · {% endif %}
+            {% endfor %}
+          </p>
+        </div>
+      {% endfor %}
+    {% else %}
+      <p class="unavailable">No clustering results yet.</p>
+    {% endif %}
+
+    <h3>Standouts</h3>
+    <p class="chart-note">Books whose overall resemblance to the rest of the collection was unusually low.</p>
+    {% if outliers %}
+      <ul class="clean">
+        {% for o in outliers %}
+          <li>
+            <a href="{{ o.href }}"><strong>{{ o.title }}</strong></a>
+            {% if o.n_words_display and o.n_words_display != '—' %}
+              <span class="chart-note">({{ o.n_words_display }} words)</span>
+            {% endif %}
+            <div class="chart-note">{{ o.reason }}</div>
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p class="unavailable">No standouts flagged.</p>
+    {% endif %}
+  </section>
+
+  <section class="block" id="charts">
+    <h2>Collection charts</h2>
+    {% for fig in figures %}
+      {% if fig.id not in ["status_breakdown", "book_lengths"] %}
+        <h3>{{ fig.title }}</h3>
+        <div class="chart">
+          <div class="plotly-target" data-plotly-spec='{{ fig.figure_json | tojson }}'></div>
+        </div>
+      {% endif %}
+    {% endfor %}
+  </section>
+
+  {% if patterns %}
+  <section class="block" id="patterns">
+    <h2>Notable patterns</h2>
+    <ul class="clean">
+      {% for p in patterns %}
+        <li>{% if p is mapping %}{{ p.description or p.summary or p }}{% else %}{{ p }}{% endif %}</li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+{% endblock %}
+{% block scripts %}
+  {{ super() }}
+  <script>
+    (function () {
+      var input = document.getElementById("book-search");
+      var table = document.getElementById("book-table");
+      if (!input || !table) return;
+      input.addEventListener("input", function () {
+        var q = (input.value || "").toLowerCase().trim();
+        table.querySelectorAll("tbody tr").forEach(function (row) {
+          var blob = row.getAttribute("data-search") || "";
+          row.style.display = (!q || blob.indexOf(q) !== -1) ? "" : "none";
+        });
+      });
+    })();
+  </script>
+{% endblock %}

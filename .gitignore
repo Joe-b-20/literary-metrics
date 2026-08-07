@@ -1,0 +1,76 @@
+# Outputs and caches
+outputs/
+.cache/
+*.duckdb
+*.duckdb.wal
+
+# Local EPUB corpora (large binaries; never commit copyrighted books)
+epub_books/*
+!epub_books/.gitkeep
+epub_books_diversity/
+_deferred_epubs/
+*.epub
+!tests/fixtures/epubs/*.epub
+
+# Generated web gallery data (rebuild with web/scripts/export_data.py)
+web/public/data/books/
+web/public/data/corpus/
+web/public/data/*.json
+
+# Vendored Plotly bundle (~5MB); runtime falls back to the plotly package
+book_analyzer/reporting/static/plotly.min.js
+**/plotly.min.js
+
+# Internal / local-only planning notes
+goal.md
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Models / downloads
+.models/
+models_cache/
+.hf_cache/
+.cache/huggingface/
+*.pt
+*.bin
+*.onnx
+*.safetensors
+*.h5
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Conda
+.conda/

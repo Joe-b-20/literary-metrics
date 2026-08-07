@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} — Book Analyzer{% endblock %}
+{% block brand_href %}{{ corpus_href }}{% endblock %}
+{% block nav %}
+  <a href="{{ corpus_href }}">Corpus</a>
+  <a href="{{ extraction_quality_href }}">Extraction quality</a>
+  <a href="#figures">Figures</a>
+  <a href="#written">Written report</a>
+{% endblock %}
+{% block plotly_paths %}
+candidates = ["./assets/plotly.min.js", "../assets/plotly.min.js"];
+{% endblock %}
+{% block content %}
+  <div class="hero">
+    <p class="eyebrow">Per-book analytical report</p>
+    <h1>{{ title }}</h1>
+    <p class="lede">
+      Interactive measurements for <strong>{{ title }}</strong>
+      {% if author %} by {{ author }}{% endif %}.
+      Charts distinguish raw and smoothed signals. Written findings cite metric names and passage IDs.
+    </p>
+    <div class="meta-row">
+      <span class="pill">book id: {{ book_id }}</span>
+      <span class="pill">mode: {{ generation_mode }}</span>
+      {% if language %}
+        <span class="pill">lang: {{ language }}</span>
+      {% endif %}
+      <a class="pill" href="{{ extraction_quality_href }}">Extraction quality →</a>
+    </div>
+  </div>
+
+  <section class="block" id="toc">
+    <h2>Contents</h2>
+    <div class="toc">
+      <div><a href="#figures">Visual measurements</a></div>
+      <div><a href="#written">Written analytical report</a></div>
+      <div><a href="#evidence">Evidence passages</a></div>
+      {% for fig in figures %}
+        <div><a href="#fig-{{ fig.id }}">{{ fig.title }}</a></div>
+      {% endfor %}
+    </div>
+    <p class="chart-note">{{ offline_note }}</p>
+  </section>
+
+  <section class="block" id="figures">
+    <h2>Visual measurements</h2>
+    <p class="chart-note">
+      Where smoothing is used, faint lines are <strong>raw</strong> and stronger lines are <strong>smoothed</strong>.
+      Hover points expose positions and identifiers when present.
+    </p>
+    {% for fig in figures %}
+      <div id="fig-{{ fig.id }}">
+        <h3>{{ fig.title }}
+          <span class="pill">{{ fig.signal_kind }}</span>
+          {% if not fig.available %}<span class="pill warn">unavailable</span>{% endif %}
+        </h3>
+        {% if fig.note %}<p class="chart-note">{{ fig.note }}</p>{% endif %}
+        {% if fig.raw_included or fig.smoothed_included %}
+          <p class="chart-note">
+            {% if fig.raw_included %}raw included{% endif %}
+            {% if fig.raw_included and fig.smoothed_included %} · {% endif %}
+            {% if fig.smoothed_included %}smoothed included{% endif %}
+          </p>
+        {% endif %}
+        <div class="chart" id="plotly-{{ fig.id }}">
+          <div class="plotly-target"
+               data-plotly-spec='{{ fig.figure_json | tojson }}'></div>
+        </div>
+      </div>
+    {% endfor %}
+  </section>
+
+  <section class="block" id="written">
+    <h2>Written analytical report</h2>
+    {% for section in sections %}
+      <h3 id="sec-{{ section.key }}">{{ section.title }}</h3>
+      {% if not section.available and not section.paragraphs %}
+        <p class="unavailable">Measurements for this section are unavailable.</p>
+      {% endif %}
+      {% for para in section.paragraphs %}
+        <p>{{ para }}</p>
+      {% endfor %}
+      {% if section.bullets %}
+        <ul class="clean">
+          {% for b in section.bullets %}
+            <li>{{ b }}</li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+    {% endfor %}
+  </section>
+
+  <section class="block" id="evidence">
+    <h2>Evidence passages</h2>
+    <p class="chart-note">Short excerpts only. Full text remains in machine-readable outputs.</p>
+    {% if evidence %}
+      {% for ev in evidence %}
+        <div class="evidence">
+          <div><code>{{ ev.metric }}</code>
+            {% if ev.passage_id %} @ <code>{{ ev.passage_id }}</code>{% endif %}
+            {% if ev.section %} · {{ ev.section }}{% endif %}
+          </div>
+          <div>{{ ev.text }}</div>
+        </div>
+      {% endfor %}
+    {% else %}
+      <p class="unavailable">No short evidence excerpts were supplied for this book.</p>
+    {% endif %}
+  </section>
+{% endblock %}
+{% block footer %}
+  <p>
+    <a href="{{ corpus_href }}">← Corpus report</a>
+    · <a href="{{ extraction_quality_href }}">Extraction quality</a>
+    · Book Analyzer local report
+  </p>
+{% endblock %}
