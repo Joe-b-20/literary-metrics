@@ -170,4 +170,96 @@ Documented by `build_extraction_quality_payload`:
 
 ## Catalog (`catalog.duckdb`)
 
-Queryable views/tables mirroring the parquet/JSON identifiers above (sentences, emotions, entities, change points, fingerprints, warnings). Exact DDL is owned by the persistence module; joins always use the same stable ids as files.
+Queryable tables mirroring parquet/JSON identifiers. DDL lives in
+`book_analyzer.corpus.catalog`. Metric values are stored **long-form** in
+`sentence_metrics(sentence_id, book_id, metric, value)` — there is no wide
+`compound` column on that table. Use `metric = 'compound'` (or another
+numeric column name melted from analysis parquet).
+
+Executable copies of every example below live in
+`tests/unit/test_catalog_query_docs.py`.
+
+### Most negative passages (by sentiment compound)
+
+```sql
+SELECT s.book_id, s.sentence_id, s.chapter_id, s.text, m.value AS compound
+FROM sentence_metrics m
+JOIN sentences s ON s.sentence_id = m.sentence_id
+WHERE m.metric IN ('compound', 'sentiment_compound', 'vader_compound')
+  AND m.value <= -0.6
+ORDER BY m.value ASC
+LIMIT 100;
+```
+
+### Highest emotional entropy
+
+```sql
+SELECT s.book_id, s.sentence_id, s.text, m.value AS emotion_entropy
+FROM sentence_metrics m
+JOIN sentences s ON s.sentence_id = m.sentence_id
+WHERE m.metric IN ('entropy', 'emotion_entropy')
+ORDER BY m.value DESC NULLS LAST
+LIMIT 100;
+```
+
+### Pacing extremes
+
+```sql
+SELECT s.book_id, s.sentence_id, s.text, m.value AS pacing_score
+FROM sentence_metrics m
+JOIN sentences s ON s.sentence_id = m.sentence_id
+WHERE m.metric = 'pacing_score'
+ORDER BY m.value DESC NULLS LAST
+LIMIT 50;
+```
+
+### Change points
+
+```sql
+SELECT book_id, change_point_id, signal, position, chapter_id, score, kind
+FROM change_points
+ORDER BY book_id, position
+LIMIT 200;
+```
+
+### Entity mentions
+
+```sql
+SELECT e.book_id, e.sentence_id, e.text AS entity, e.label, s.text AS sentence
+FROM entities e
+LEFT JOIN sentences s ON s.sentence_id = e.sentence_id
+WHERE lower(e.text) LIKE lower('%scrooge%')
+   OR lower(coalesce(e.normalized, '')) LIKE lower('%scrooge%')
+LIMIT 200;
+```
+
+### Topic passages
+
+```sql
+SELECT t.book_id, t.unit_id, t.topic_id, t.probability, t.status, s.text, s.chapter_id
+FROM topics t
+LEFT JOIN sentences s ON s.sentence_id = t.unit_id
+WHERE t.topic_id = 0 AND t.status = 'assigned'
+ORDER BY t.probability DESC NULLS LAST
+LIMIT 200;
+```
+
+### Motif occurrences
+
+```sql
+SELECT motif_id, book_id, kind, label, occurrence_id, sentence_id, chapter_id, position, score
+FROM motifs
+ORDER BY book_id, motif_id
+LIMIT 200;
+```
+
+### Nearest-neighbor books (stylistic / composite)
+
+```sql
+SELECT book_a, book_b, resemblance_type, weighted_score, explanation
+FROM book_comparisons
+WHERE resemblance_type IN ('stylistic', 'composite')
+  AND (book_a = 'some_book_id' OR book_b = 'some_book_id')
+ORDER BY weighted_score DESC NULLS LAST
+LIMIT 10;
+```

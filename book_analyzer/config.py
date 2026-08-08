@@ -85,7 +85,11 @@ class ModelsConfig(_StrictModel):
     emotion: str = "j-hartmann/emotion-english-distilroberta-base"
     spacy_model: str = "en_core_web_sm"
     topic_backend: Literal["bertopic", "sklearn", "auto"] = "auto"
-    prefer_multilingual_embeddings: bool = False
+    # When true (default), all books use the multilingual MiniLM variant so
+    # mixed-language corpora share one embedding/topic space. Set false only
+    # for English-only corpora that intentionally opt into the faster
+    # English MiniLM — non-English books still force the multilingual model.
+    prefer_multilingual_embeddings: bool = True
 
     @field_validator("embedding", "emotion", "spacy_model")
     @classmethod

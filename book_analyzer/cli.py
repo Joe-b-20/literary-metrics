@@ -373,8 +373,9 @@ def validate(
 
     Never recomputes analyses — only reads what is already on disk (parquet,
     JSON, the DuckDB catalog when present) and writes/refreshes
-    ``outputs/validation_summary.json``. Exits non-zero when critical issues
-    make the outputs untrustworthy (``trust_ready`` is False).
+    ``outputs/validation_summary.json``. Exits non-zero only when overall
+    readiness is ``not_ready`` (hard integrity failure). ``ready_with_caveats``
+    exits 0 but is reported clearly — caveats are not silent.
     """
     from book_analyzer.validation.summary import write_validation_summary
 
@@ -385,7 +386,10 @@ def validate(
 
     summary = write_validation_summary(out_dir)
     _print_validation_summary(summary, book_filter=book)
-    raise typer.Exit(0 if summary.get("trust_ready") else 1)
+    readiness = (summary.get("readiness") or {}).get("overall")
+    if readiness is None:
+        raise typer.Exit(0 if summary.get("trust_ready") else 1)
+    raise typer.Exit(1 if readiness == "not_ready" else 0)
 
 
 def _print_validation_summary(summary: dict[str, Any], *, book_filter: list[str] | None = None) -> None:
@@ -402,7 +406,20 @@ def _print_validation_summary(summary: dict[str, Any], *, book_filter: list[str]
     for key in ("books_discovered", "books_extracted", "books_with_reports"):
         overview.add_row(key, str(summary.get(key)))
     overview.add_row("trust_ready", str(summary.get("trust_ready")))
+    readiness = summary.get("readiness") or {}
+    overview.add_row("readiness", str(readiness.get("overall")))
     console.print(overview)
+    if readiness.get("caveats"):
+        console.print(
+            Panel(
+                "\n".join(
+                    f"- [{c.get('scope')}] {c.get('code')}: {c.get('detail')}"
+                    for c in readiness["caveats"][:30]
+                ),
+                title="[bold yellow]Readiness caveats[/bold yellow]",
+                border_style="yellow",
+            )
+        )
 
     if summary.get("trust_blockers"):
         console.print(

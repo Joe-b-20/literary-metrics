@@ -382,8 +382,20 @@ def _emotion_model_key(config: Any, device: DeviceInfo) -> str:
     return f"emotion:{config.models.emotion}:{device.device}:{idx}"
 
 
-def _embed_model_key(config: Any, device: DeviceInfo) -> str:
-    return f"embed:{config.models.embedding}:{device.sentence_transformers_device}"
+def _resolved_embedding_model(config: Any, *, language: str | None = None, language_status: str | None = None) -> str:
+    from book_analyzer.analysis.embedding_policy import resolve_embedding_model
+
+    return resolve_embedding_model(
+        config.models.embedding,
+        prefer_multilingual=bool(getattr(config.models, "prefer_multilingual_embeddings", True)),
+        book_language=language,
+        book_language_status=language_status,
+    )
+
+
+def _embed_model_key(config: Any, device: DeviceInfo, model_name: str | None = None) -> str:
+    name = model_name or config.models.embedding
+    return f"embed:{name}:{device.sentence_transformers_device}"
 
 
 def _stage_status_from_result(result: dict[str, Any] | None) -> tuple[str, str]:
@@ -940,9 +952,16 @@ def handle_emotions(*, job, config, layout, device, ctx, **_kwargs) -> StageResu
 
 
 def handle_embeddings(*, job, config, layout, device, ctx, **_kwargs) -> StageResult:
+    from book_analyzer.analysis.embedding_policy import model_is_multilingual
     from book_analyzer.analysis.embeddings import EmbeddingEngine
 
     paths = _book_paths(layout, job.book_id)
+    lang_info = _language_info(_load_book_metadata(paths))
+    model_name = _resolved_embedding_model(
+        config,
+        language=lang_info.get("language"),
+        language_status=lang_info.get("language_status"),
+    )
     sentences = _sentences_from_parquet(paths["text"])
     paragraphs = _paragraphs_from_parquet(paths["text"])
     chapters = _chapters_from_parquet(paths["text"])
@@ -951,12 +970,12 @@ def handle_embeddings(*, job, config, layout, device, ctx, **_kwargs) -> StageRe
 
     def _load_engine():
         return EmbeddingEngine(
-            model_name=config.models.embedding,
+            model_name=model_name,
             device=device,
             batch_size=device.embedding_batch_size or config.device.embedding_batch_size,
         )
 
-    engine = ctx.get_or_load_model(_embed_model_key(config, device), _load_engine)
+    engine = ctx.get_or_load_model(_embed_model_key(config, device, model_name), _load_engine)
     artifacts: dict[str, str] = {}
     if not engine.available:
         write_json(
@@ -1006,13 +1025,25 @@ def handle_embeddings(*, job, config, layout, device, ctx, **_kwargs) -> StageRe
 
     write_json(
         paths["embeddings"] / "embeddings_status.json",
-        {"available": True, "reason": None, **result.to_meta()},
+        {
+            "available": True,
+            "reason": None,
+            **result.to_meta(),
+            "resolved_model_name": model_name,
+            "configured_model_name": config.models.embedding,
+            "prefer_multilingual_embeddings": bool(
+                getattr(config.models, "prefer_multilingual_embeddings", True)
+            ),
+            "model_is_multilingual": model_is_multilingual(model_name),
+            "language": lang_info.get("language"),
+            "language_status": lang_info.get("language_status"),
+        },
     )
     return StageResult(
         stage=StageName.EMBEDDINGS.value,
         book_id=job.book_id,
         status="success",
-        message="embeddings complete",
+        message=f"embeddings complete ({model_name})",
         artifacts=artifacts,
     )
 
@@ -1028,10 +1059,20 @@ def handle_topics(*, job, config, layout, device, ctx, **_kwargs) -> StageResult
         import numpy as np
 
         embeddings = np.load(emb_path)
+    lang_info = _language_info(_load_book_metadata(paths))
+    topic_embed_model = (
+        _resolved_embedding_model(
+            config,
+            language=lang_info.get("language"),
+            language_status=lang_info.get("language_status"),
+        )
+        if embeddings is not None
+        else None
+    )
     modeler = TopicModeler(
         backend=config.models.topic_backend,
         config=config.topics,
-        embedding_model_name=config.models.embedding if embeddings is not None else None,
+        embedding_model_name=topic_embed_model,
     )
     topic_result = modeler.fit_book(sentences, embeddings=embeddings)
     result = {
@@ -1919,7 +1960,13 @@ _CORPUS_TOPIC_MAX_CHAPTER_DOCS = 80
 _CORPUS_TOPIC_MAX_SENTENCE_DOCS = 300
 
 
-def _fingerprint_dims_for_book(analysis_dir: Path) -> dict[str, float] | None:
+def _fingerprint_dims_for_book(
+    analysis_dir: Path,
+    *,
+    language: str | None = None,
+    language_status: str | None = None,
+    language_confidence: float | None = None,
+) -> dict[str, float] | None:
     """Load a book's stylistic fingerprint as a name→value dict.
 
     Reads the ``dimensions`` list persisted by ``analyze_fingerprint``
@@ -1927,7 +1974,14 @@ def _fingerprint_dims_for_book(analysis_dir: Path) -> dict[str, float] | None:
     Unavailable/non-finite dimensions and :data:`_FINGERPRINT_EXCLUDE_DIMS`
     are omitted (not coerced to 0) so cross-book alignment happens by name
     with real gaps, not fabricated values.
+
+    For non-English books, English-lexicon / spaCy / VADER / English-emotion
+    dimensions are dropped even if a finite value was stored (e.g. near-zero
+    English function-word rate on French text).
     """
+    from book_analyzer.corpus.validity import LANGUAGE_DEPENDENT_FINGERPRINT_DIMS
+    from book_analyzer.text.language import english_gate
+
     fp_path = analysis_dir / "fingerprint.json"
     if not fp_path.exists():
         return None
@@ -1938,12 +1992,19 @@ def _fingerprint_dims_for_book(analysis_dir: Path) -> dict[str, float] | None:
     dims = fp.get("dimensions")
     if not isinstance(dims, list):
         return None
+    english_ok, _ = english_gate(
+        language,
+        language_confidence,
+        status=language_status,
+    )
     out: dict[str, float] = {}
     for d in dims:
         if not isinstance(d, dict):
             continue
         name = d.get("dimension") or d.get("name")
         if not name or name in _FINGERPRINT_EXCLUDE_DIMS:
+            continue
+        if not english_ok and str(name) in LANGUAGE_DEPENDENT_FINGERPRINT_DIMS:
             continue
         value = d.get("value")
         if value is None:
@@ -1958,22 +2019,36 @@ def _fingerprint_dims_for_book(analysis_dir: Path) -> dict[str, float] | None:
     return out or None
 
 
-def _lexical_vector_for_book(analysis_dir: Path) -> dict[str, float] | None:
-    """Fixed-vocabulary function-word + POS-proportion vector for one book.
+def _lexical_vector_for_book(
+    analysis_dir: Path,
+    *,
+    language: str | None = None,
+    language_status: str | None = None,
+    language_confidence: float | None = None,
+) -> dict[str, float] | None:
+    """Fixed-vocabulary English function-word + POS-proportion vector.
 
-    Function-word shares come from ``lexical_function_words.parquet``
-    (fixed vocabulary: :data:`book_analyzer.analysis.lexical.FUNCTION_WORDS`).
-    POS proportions come from ``pos_book.parquet`` over the canonical
-    universal tagset. Both are zero-filled for words/tags that legitimately
-    never occurred (a real measurement), not left NaN. Returns ``None`` only
-    when neither artifact exists at all for this book.
+    The function-word list and default spaCy model are English-oriented.
+    Non-English books must not receive a finite lexical similarity score
+    built from near-zero English function-word hits (missing ≠ measured zero).
+    Returns ``None`` when the language gate fails or neither artifact exists.
     """
     from book_analyzer.analysis.lexical import FUNCTION_WORDS
+    from book_analyzer.text.language import english_gate
+
+    allowed, _reason = english_gate(
+        language,
+        language_confidence,
+        status=language_status,
+    )
+    if not allowed:
+        return None
 
     vec: dict[str, float] = {f"fw_{w}": 0.0 for w in sorted(FUNCTION_WORDS)}
     for tag in _CANONICAL_POS_TAGS:
         vec[f"pos_{tag}"] = 0.0
-    have_any = False
+    have_fw = False
+    have_pos = False
 
     fw_path = analysis_dir / "lexical_function_words.parquet"
     if fw_path.exists():
@@ -1986,7 +2061,7 @@ def _lexical_vector_for_book(analysis_dir: Path) -> dict[str, float] | None:
                 key = f"fw_{row['function_word']}"
                 if key in vec:
                     vec[key] = float(row["proportion"])
-            have_any = True
+            have_fw = True
 
     pos_path = analysis_dir / "pos_book.parquet"
     if pos_path.exists():
@@ -2000,9 +2075,13 @@ def _lexical_vector_for_book(analysis_dir: Path) -> dict[str, float] | None:
                 col = f"pos_{tag}_prop"
                 if col in row.index and pd.notna(row[col]):
                     vec[f"pos_{tag}"] = float(row[col])
-            have_any = True
+            have_pos = True
 
-    return vec if have_any else None
+    # Require POS for a full English lexical profile. Function-word-only
+    # vectors with zero-filled POS would invent "measured zero" tag shares.
+    if not (have_fw and have_pos):
+        return None
+    return vec
 
 
 def _axis_availability(matrices: dict[str, pd.DataFrame]) -> dict[str, dict[str, int]]:
@@ -2164,10 +2243,20 @@ def handle_corpus_compare(*, job, config, layout, device, ctx, books=None, **_kw
 
     # Pass 1: raw fingerprint dims per book, so z-scoring below is aligned by
     # *name* across the whole corpus (not by position on whichever book's
-    # dims happened to be enumerated first).
+    # dims happened to be enumerated first). Language-dependent dims are
+    # dropped for non-English books before alignment.
     raw_fp_by_book: dict[str, dict[str, float]] = {}
+    lang_by_book: dict[str, dict[str, Any]] = {}
     for b in book_list:
-        dims = _fingerprint_dims_for_book(_book_paths(layout, b.book_id)["analysis"])
+        paths = _book_paths(layout, b.book_id)
+        lang_info = _language_info(_load_book_metadata(paths))
+        lang_by_book[b.book_id] = lang_info
+        dims = _fingerprint_dims_for_book(
+            paths["analysis"],
+            language=lang_info.get("language"),
+            language_status=lang_info.get("language_status"),
+            language_confidence=lang_info.get("language_confidence"),
+        )
         if dims:
             raw_fp_by_book[b.book_id] = dims
     fp_names, normalized_fp_by_book = (
@@ -2203,10 +2292,24 @@ def handle_corpus_compare(*, job, config, layout, device, ctx, books=None, **_kw
         if mech is not None and "n_words" in mech.columns:
             n_words = int(mech["n_words"].sum())
 
+        lang_info = lang_by_book.get(b.book_id) or _language_info(_load_book_metadata(paths))
+
         emb = None
         emb_path = paths["embeddings"] / "book_embedding.npy"
         if emb_path.exists():
             emb = np.load(emb_path).reshape(-1)
+        emb_meta_path = paths["embeddings"] / "embeddings_status.json"
+        emb_model = None
+        emb_multilingual = None
+        if emb_meta_path.exists():
+            try:
+                emb_meta = json.loads(emb_meta_path.read_text(encoding="utf-8"))
+                emb_model = emb_meta.get("resolved_model_name") or emb_meta.get("model_name")
+                emb_multilingual = emb_meta.get("model_is_multilingual")
+            except Exception:  # noqa: BLE001
+                emb_meta = {}
+        else:
+            emb_meta = {}
 
         raw_dims = raw_fp_by_book.get(b.book_id)
         norm_vec = normalized_fp_by_book.get(b.book_id)
@@ -2224,18 +2327,44 @@ def handle_corpus_compare(*, job, config, layout, device, ctx, books=None, **_kw
             emotion_series = emo["intensity"].astype(float).tolist()
 
         pacing_series = None
+        pacing_components: list[str] = []
         pac = _load_analysis_frame(paths["analysis"], "pacing")
         if pac is not None and "pacing_score" in pac.columns:
             pacing_series = pac["pacing_score"].astype(float).tolist()
+        pac_meta_path = paths["analysis"] / "pacing_meta.json"
+        if pac_meta_path.exists():
+            try:
+                pac_meta = json.loads(pac_meta_path.read_text(encoding="utf-8"))
+                weights_used = pac_meta.get("weights_used") or {}
+                if isinstance(weights_used, dict):
+                    pacing_components = sorted(weights_used.keys())
+            except Exception:  # noqa: BLE001
+                pacing_components = []
 
-        lexical_vec = _lexical_vector_for_book(paths["analysis"])
+        lexical_vec = _lexical_vector_for_book(
+            paths["analysis"],
+            language=lang_info.get("language"),
+            language_status=lang_info.get("language_status"),
+            language_confidence=lang_info.get("language_confidence"),
+        )
 
         topic_shares = None
+        topic_emb_model = None
         if isinstance(topic_hist_df, pd.DataFrame) and topic_cols:
             row = topic_hist_df[topic_hist_df["book_id"].astype(str) == str(b.book_id)]
             if not row.empty:
                 r = row.iloc[0]
                 topic_shares = {c: (float(r[c]) if pd.notna(r[c]) else 0.0) for c in topic_cols}
+        topic_meta_path = corpus_dir / "corpus_topic_model_meta.json"
+        if topic_meta_path.exists():
+            try:
+                topic_emb_model = json.loads(topic_meta_path.read_text(encoding="utf-8")).get(
+                    "embedding_model_name"
+                )
+            except Exception:  # noqa: BLE001
+                topic_emb_model = None
+
+        from book_analyzer.analysis.embedding_policy import model_is_multilingual
 
         features.append(
             book_features_from_artifacts(
@@ -2249,6 +2378,21 @@ def handle_corpus_compare(*, job, config, layout, device, ctx, books=None, **_kw
                 lexical=lexical_vec,
                 n_words=n_words,
                 n_sentences=n_sent,
+                extra_meta={
+                    "language": lang_info.get("language"),
+                    "language_status": lang_info.get("language_status"),
+                    "embedding_model": emb_model,
+                    "embedding_english_only": bool(
+                        emb_model and not (
+                            emb_multilingual
+                            if emb_multilingual is not None
+                            else model_is_multilingual(str(emb_model))
+                        )
+                    ),
+                    "topic_embedding_model": topic_emb_model or emb_model,
+                    "lexical_supported": lexical_vec is not None,
+                    "pacing_components_used": pacing_components,
+                },
             )
         )
 

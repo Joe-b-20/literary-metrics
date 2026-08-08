@@ -34,7 +34,7 @@ function lerpColor(a: [number, number, number], b: [number, number, number], t: 
 
 export default function SimilarityHeatmap({ matrix, booksById, maxLabels = 24 }: Props) {
   const c = useChartTheme()
-  const [hover, setHover] = useState<{ a: string; b: string; score: number } | null>(null)
+  const [hover, setHover] = useState<{ a: string; b: string; score: number | null } | null>(null)
 
   const low = useMemo(() => {
     const cs = getComputedStyle(document.documentElement)
@@ -73,7 +73,8 @@ export default function SimilarityHeatmap({ matrix, booksById, maxLabels = 24 }:
       keep.map((ci) => {
         const row = allMatrix[ri]
         const v = row?.[ci]
-        return typeof v === 'number' && Number.isFinite(v) ? v : 0
+        // Distinguish unavailable/unsupported (null) from genuine low similarity (0).
+        return typeof v === 'number' && Number.isFinite(v) ? v : null
       }),
     )
     return { ids, labels, cells, size: ids.length }
@@ -118,16 +119,24 @@ export default function SimilarityHeatmap({ matrix, booksById, maxLabels = 24 }:
               </div>
               {ids.map((colId, ci) => {
                 const score = cells[ri][ci]
+                const unavailable = score === null
                 const aTitle = booksById[rowId]?.title || rowId
                 const bTitle = booksById[colId]?.title || colId
+                const label = unavailable
+                  ? `${aTitle} versus ${bTitle}: unavailable`
+                  : `${aTitle} versus ${bTitle}: ${score!.toFixed(3)}`
                 return (
                   <button
                     key={`${rowId}-${colId}`}
                     type="button"
-                    className="heatmap__cell"
-                    style={{ background: color(score), width: cell, height: cell }}
-                    aria-label={`${aTitle} versus ${bTitle}: ${score.toFixed(3)}`}
-                    title={`${aTitle} ↔ ${bTitle}: ${score.toFixed(3)}`}
+                    className={`heatmap__cell${unavailable ? ' heatmap__cell--unavailable' : ''}`}
+                    style={{
+                      background: unavailable ? 'var(--chart-heatmap-unavailable, #c5c9d0)' : color(score!),
+                      width: cell,
+                      height: cell,
+                    }}
+                    aria-label={label}
+                    title={label}
                     onMouseEnter={() => setHover({ a: rowId, b: colId, score })}
                     onFocus={() => setHover({ a: rowId, b: colId, score })}
                     onMouseLeave={() => setHover(null)}
@@ -143,6 +152,8 @@ export default function SimilarityHeatmap({ matrix, booksById, maxLabels = 24 }:
         <span>Low</span>
         <div className="heatmap__ramp" style={{ background: ramp }} />
         <span>High</span>
+        <span className="heatmap__unavailable-swatch" title="Unsupported or unavailable comparison" />
+        <span>Unavailable</span>
       </div>
       {hover ? (
         <p className="heatmap__hover muted" aria-live="polite">
@@ -150,7 +161,7 @@ export default function SimilarityHeatmap({ matrix, booksById, maxLabels = 24 }:
           {' ↔ '}
           <strong>{booksById[hover.b]?.title || hover.b}</strong>
           {': '}
-          {hover.score.toFixed(3)}
+          {hover.score === null ? 'unavailable' : hover.score.toFixed(3)}
         </p>
       ) : (
         <p className="heatmap__hover muted">Hover or focus a cell to read the pair score.</p>

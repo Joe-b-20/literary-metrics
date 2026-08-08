@@ -32,7 +32,7 @@ models:
   emotion: j-hartmann/emotion-english-distilroberta-base
   spacy_model: en_core_web_sm
   topic_backend: auto
-  prefer_multilingual_embeddings: false
+  prefer_multilingual_embeddings: true
 
 segmentation:
   min_paragraph_chars: 1

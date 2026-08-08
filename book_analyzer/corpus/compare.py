@@ -339,6 +339,7 @@ def book_features_from_artifacts(
     lexical: Mapping[str, float] | np.ndarray | None = None,
     n_words: int = 0,
     n_sentences: int = 0,
+    extra_meta: Mapping[str, Any] | None = None,
 ) -> BookFeatures:
     """Convenience constructor normalizing heterogeneous artifact inputs.
 
@@ -351,7 +352,7 @@ def book_features_from_artifacts(
     downstream tables (:func:`_fingerprint_table`) can label columns by name
     instead of by position.
     """
-    meta: dict[str, Any] = {}
+    meta: dict[str, Any] = dict(extra_meta or {})
     if fingerprint_dim_names:
         meta["fingerprint_dim_names"] = list(fingerprint_dim_names)
     return BookFeatures(
@@ -423,6 +424,302 @@ def zscore_by_name(
 # ---------------------------------------------------------------- internals --
 
 
+def _axis_pair_validity(
+    book_a: BookFeatures,
+    book_b: BookFeatures,
+    resemblance: ResemblanceType,
+    *,
+    score: float,
+    shared_dims: Sequence[str] | None = None,
+) -> "ComparisonValidity":
+    from book_analyzer.analysis.embedding_policy import semantic_models_compatible
+    from book_analyzer.corpus.validity import (
+        LANGUAGE_INDEPENDENT_FINGERPRINT_DIMS,
+        LANGUAGE_INDEPENDENT_PACING_COMPONENTS,
+        ComparisonValidity,
+        coverage,
+        languages_compatible,
+        status_from_coverage,
+    )
+
+    lang_a = (book_a.meta or {}).get("language")
+    lang_b = (book_b.meta or {}).get("language")
+    lang_compat = languages_compatible(
+        str(lang_a) if lang_a else None,
+        str(lang_b) if lang_b else None,
+    )
+    models = {
+        "book_a": (book_a.meta or {}).get("embedding_model"),
+        "book_b": (book_b.meta or {}).get("embedding_model"),
+    }
+
+    if resemblance == "semantic":
+        ma = (book_a.meta or {}).get("embedding_model")
+        mb = (book_b.meta or {}).get("embedding_model")
+        if book_a.embedding is None or book_b.embedding is None:
+            return ComparisonValidity(
+                book_a.book_id,
+                book_b.book_id,
+                resemblance,
+                None,
+                "unavailable",
+                models=models,
+                language_compatibility=lang_compat,
+                reason="missing_embedding",
+            )
+        if not semantic_models_compatible(
+            str(ma) if ma else None,
+            str(mb) if mb else None,
+        ):
+            return ComparisonValidity(
+                book_a.book_id,
+                book_b.book_id,
+                resemblance,
+                None,
+                "unsupported",
+                models=models,
+                language_compatibility=lang_compat,
+                reason="embedding_model_mismatch_or_english_model_on_non_english",
+            )
+        eng_only_a = bool((book_a.meta or {}).get("embedding_english_only"))
+        eng_only_b = bool((book_b.meta or {}).get("embedding_english_only"))
+        if (eng_only_a or eng_only_b) and lang_compat == "cross_language":
+            return ComparisonValidity(
+                book_a.book_id,
+                book_b.book_id,
+                resemblance,
+                None,
+                "unsupported",
+                models=models,
+                language_compatibility=lang_compat,
+                reason="english_oriented_embeddings_across_languages",
+            )
+        return ComparisonValidity(
+            book_a.book_id,
+            book_b.book_id,
+            resemblance,
+            score,
+            "fully_supported",
+            dimensions_available=["book_embedding"],
+            dimensions_expected=["book_embedding"],
+            coverage_fraction=1.0,
+            models=models,
+            language_compatibility=lang_compat,
+            reason=None,
+        )
+
+    if resemblance == "topic":
+        space_a = (book_a.meta or {}).get("topic_embedding_model") or (
+            book_a.meta or {}
+        ).get("embedding_model")
+        space_b = (book_b.meta or {}).get("topic_embedding_model") or (
+            book_b.meta or {}
+        ).get("embedding_model")
+        if book_a.topic_histogram is None or book_b.topic_histogram is None:
+            return ComparisonValidity(
+                book_a.book_id,
+                book_b.book_id,
+                resemblance,
+                None,
+                "unavailable",
+                models={"book_a": space_a, "book_b": space_b},
+                language_compatibility=lang_compat,
+                reason="missing_topic_histogram",
+            )
+        if not semantic_models_compatible(
+            str(space_a) if space_a else None,
+            str(space_b) if space_b else None,
+        ):
+            return ComparisonValidity(
+                book_a.book_id,
+                book_b.book_id,
+                resemblance,
+                None,
+                "unsupported",
+                models={"book_a": space_a, "book_b": space_b},
+                language_compatibility=lang_compat,
+                reason="topic_embedding_space_mismatch",
+            )
+        return ComparisonValidity(
+            book_a.book_id,
+            book_b.book_id,
+            resemblance,
+            score,
+            "fully_supported",
+            dimensions_available=["topic_histogram"],
+            dimensions_expected=["topic_histogram"],
+            coverage_fraction=1.0,
+            models={"book_a": space_a, "book_b": space_b},
+            language_compatibility=lang_compat,
+        )
+
+    if resemblance == "lexical":
+        if book_a.lexical_vector is None or book_b.lexical_vector is None:
+            return ComparisonValidity(
+                book_a.book_id,
+                book_b.book_id,
+                resemblance,
+                None,
+                "unavailable",
+                language_compatibility=lang_compat,
+                reason="lexical_vector_unavailable_for_language_or_missing",
+            )
+        # English function-word / POS vectors only — cross-language is unsupported.
+        if lang_compat == "cross_language":
+            return ComparisonValidity(
+                book_a.book_id,
+                book_b.book_id,
+                resemblance,
+                None,
+                "unsupported",
+                language_compatibility=lang_compat,
+                reason="english_lexical_profile_not_comparable_across_languages",
+            )
+        lex_ok_a = bool((book_a.meta or {}).get("lexical_supported", True))
+        lex_ok_b = bool((book_b.meta or {}).get("lexical_supported", True))
+        if not (lex_ok_a and lex_ok_b):
+            return ComparisonValidity(
+                book_a.book_id,
+                book_b.book_id,
+                resemblance,
+                None,
+                "unsupported",
+                language_compatibility=lang_compat,
+                reason="lexical_profile_not_supported_for_language",
+            )
+        return ComparisonValidity(
+            book_a.book_id,
+            book_b.book_id,
+            resemblance,
+            score,
+            "fully_supported",
+            dimensions_available=["function_words", "pos_proportions"],
+            dimensions_expected=["function_words", "pos_proportions"],
+            coverage_fraction=1.0,
+            language_compatibility=lang_compat,
+        )
+
+    if resemblance == "stylistic":
+        names_a = (book_a.meta or {}).get("fingerprint_dim_names") or []
+        names_b = (book_b.meta or {}).get("fingerprint_dim_names") or []
+        shared = list(shared_dims or [])
+        if not shared:
+            return ComparisonValidity(
+                book_a.book_id,
+                book_b.book_id,
+                resemblance,
+                None,
+                "unavailable",
+                dimensions_expected=sorted(LANGUAGE_INDEPENDENT_FINGERPRINT_DIMS),
+                language_compatibility=lang_compat,
+                reason="no_shared_fingerprint_dimensions",
+            )
+        expected = sorted(LANGUAGE_INDEPENDENT_FINGERPRINT_DIMS)
+        # Prefer reporting the independent dims that actually participated.
+        independent_used = [d for d in shared if d in LANGUAGE_INDEPENDENT_FINGERPRINT_DIMS]
+        status = status_from_coverage(available=independent_used or shared, expected=expected)
+        # If only language-dependent dims are shared, do not trust the score.
+        if not independent_used and lang_compat == "cross_language":
+            status = "unsupported"
+        frac = coverage(independent_used or shared, expected)
+        return ComparisonValidity(
+            book_a.book_id,
+            book_b.book_id,
+            resemblance,
+            score if status in {"fully_supported", "partially_supported"} else None,
+            status,
+            dimensions_available=list(independent_used or shared),
+            dimensions_expected=expected,
+            coverage_fraction=frac,
+            language_compatibility=lang_compat,
+            reason=None
+            if status in {"fully_supported", "partially_supported"}
+            else "insufficient_language_independent_fingerprint_coverage",
+        )
+
+    if resemblance == "pacing":
+        comps_a = list((book_a.meta or {}).get("pacing_components_used") or [])
+        comps_b = list((book_b.meta or {}).get("pacing_components_used") or [])
+        shared = sorted(set(comps_a) & set(comps_b))
+        expected = sorted(LANGUAGE_INDEPENDENT_PACING_COMPONENTS)
+        independent_used = [c for c in shared if c in LANGUAGE_INDEPENDENT_PACING_COMPONENTS]
+        if book_a.pacing_arc is None or book_b.pacing_arc is None:
+            return ComparisonValidity(
+                book_a.book_id,
+                book_b.book_id,
+                resemblance,
+                None,
+                "unavailable",
+                dimensions_expected=expected,
+                language_compatibility=lang_compat,
+                reason="missing_pacing_arc",
+            )
+        status = status_from_coverage(
+            available=independent_used or shared,
+            expected=expected,
+            min_full=0.99,
+            min_partial=0.4,
+        )
+        frac = coverage(independent_used or shared, expected)
+        return ComparisonValidity(
+            book_a.book_id,
+            book_b.book_id,
+            resemblance,
+            score if status in {"fully_supported", "partially_supported"} else None,
+            status,
+            dimensions_available=list(independent_used or shared),
+            dimensions_expected=expected,
+            coverage_fraction=frac,
+            language_compatibility=lang_compat,
+            reason=None
+            if status != "unsupported"
+            else "pacing_dominated_by_missing_language_dependent_components",
+        )
+
+    if resemblance == "emotional_arc":
+        if book_a.emotion_arc is None or book_b.emotion_arc is None:
+            return ComparisonValidity(
+                book_a.book_id,
+                book_b.book_id,
+                resemblance,
+                None,
+                "unavailable",
+                language_compatibility=lang_compat,
+                reason="missing_emotion_arc",
+            )
+        if lang_compat == "cross_language":
+            return ComparisonValidity(
+                book_a.book_id,
+                book_b.book_id,
+                resemblance,
+                None,
+                "unsupported",
+                language_compatibility=lang_compat,
+                reason="english_emotion_model_not_cross_lingual",
+            )
+        return ComparisonValidity(
+            book_a.book_id,
+            book_b.book_id,
+            resemblance,
+            score,
+            "fully_supported",
+            dimensions_available=["emotion_intensity"],
+            dimensions_expected=["emotion_intensity"],
+            coverage_fraction=1.0,
+            language_compatibility=lang_compat,
+        )
+
+    # composite — validity is derived from contributing axes elsewhere
+    return ComparisonValidity(
+        book_a.book_id,
+        book_b.book_id,
+        resemblance,
+        score,
+        "fully_supported" if score == score else "unavailable",
+        language_compatibility=lang_compat,
+    )
+
+
 def _similarity_matrix(
     books: Sequence[BookFeatures],
     attr: str,
@@ -450,12 +747,32 @@ def _similarity_matrix(
         for j in range(i + 1, n):
             if not (valid[i] and valid[j]):
                 score = float("nan")
-            elif resemblance in {"emotional_arc", "pacing"}:
-                score = _arc_similarity(vectors[i], vectors[j])  # type: ignore[arg-type]
-            elif resemblance == "topic":
-                score = _histogram_similarity(vectors[i], vectors[j])  # type: ignore[arg-type]
+                shared: list[str] = []
             else:
-                score = _cosine(vectors[i], vectors[j])  # type: ignore[arg-type]
+                shared = []
+                if resemblance == "stylistic":
+                    names_i = (books[i].meta or {}).get("fingerprint_dim_names") or []
+                    names_j = (books[j].meta or {}).get("fingerprint_dim_names") or []
+                    from book_analyzer.corpus.validity import shared_finite_dims
+
+                    shared = shared_finite_dims(
+                        names_i, vectors[i], names_j, vectors[j]
+                    )
+                if resemblance in {"emotional_arc", "pacing"}:
+                    score = _arc_similarity(vectors[i], vectors[j])  # type: ignore[arg-type]
+                elif resemblance == "topic":
+                    score = _histogram_similarity(vectors[i], vectors[j])  # type: ignore[arg-type]
+                else:
+                    score = _cosine(vectors[i], vectors[j])  # type: ignore[arg-type]
+                validity = _axis_pair_validity(
+                    books[i],
+                    books[j],
+                    resemblance,
+                    score=score,
+                    shared_dims=shared,
+                )
+                if validity.status in {"unsupported", "unavailable"}:
+                    score = float("nan")
             lw = books[i].length_weight(books[j])
             # Preserve NaN when either book lacks this axis so composite /
             # neighbor logic can average *available* axes only. Storing 0.0
@@ -477,22 +794,82 @@ def _pairs_from_matrix(
     ids = list(mat.index)
     for i, a in enumerate(ids):
         for b in ids[i + 1 :]:
-            score = float(mat.loc[a, b])
-            if score != score:  # NaN — axis unavailable for this pair
-                continue
-            lw = by_id[a].length_weight(by_id[b])
-            raw = score / lw if lw > 1e-12 else score
-            rows.append(
-                PairComparison(
+            ba, bb = by_id[a], by_id[b]
+            weighted = float(mat.loc[a, b])
+            lw = ba.length_weight(bb)
+            raw = weighted / lw if (weighted == weighted and lw > 1e-12) else weighted
+
+            shared: list[str] = []
+            if resemblance == "stylistic":
+                from book_analyzer.corpus.validity import shared_finite_dims
+
+                shared = shared_finite_dims(
+                    (ba.meta or {}).get("fingerprint_dim_names"),
+                    ba.fingerprint,
+                    (bb.meta or {}).get("fingerprint_dim_names"),
+                    bb.fingerprint,
+                )
+            validity = _axis_pair_validity(
+                ba,
+                bb,
+                resemblance,
+                score=float(raw) if raw == raw else float("nan"),
+                shared_dims=shared,
+            )
+            # Persist unsupported/unavailable rows with null scores so the UI
+            # can distinguish "missing" from "low similarity".
+            if validity.status in {"unsupported", "unavailable"}:
+                row = PairComparison(
                     book_a=a,
                     book_b=b,
                     resemblance_type=resemblance,
-                    score=float(raw) if raw == raw else float("nan"),
+                    score=float("nan"),
                     length_weight=lw,
-                    weighted_score=score,
-                    explanation=_explain(resemblance, score, lw),
+                    weighted_score=float("nan"),
+                    explanation=_explain(resemblance, float("nan"), lw),
+                    details=validity.to_dict(),
                 ).to_dict()
+                row.update(
+                    {
+                        "status": validity.status,
+                        "dimensions_available": validity.dimensions_available,
+                        "dimensions_expected": validity.dimensions_expected,
+                        "coverage_fraction": validity.coverage_fraction,
+                        "models": json.dumps(validity.models, ensure_ascii=False)
+                        if validity.models
+                        else None,
+                        "language_compatibility": validity.language_compatibility,
+                        "validity_reason": validity.reason,
+                    }
+                )
+                rows.append(row)
+                continue
+            if weighted != weighted:  # NaN without a validity row — skip
+                continue
+            row = PairComparison(
+                book_a=a,
+                book_b=b,
+                resemblance_type=resemblance,
+                score=float(raw) if raw == raw else float("nan"),
+                length_weight=lw,
+                weighted_score=weighted,
+                explanation=_explain(resemblance, weighted, lw),
+                details=validity.to_dict(),
+            ).to_dict()
+            row.update(
+                {
+                    "status": validity.status,
+                    "dimensions_available": validity.dimensions_available,
+                    "dimensions_expected": validity.dimensions_expected,
+                    "coverage_fraction": validity.coverage_fraction,
+                    "models": json.dumps(validity.models, ensure_ascii=False)
+                    if validity.models
+                    else None,
+                    "language_compatibility": validity.language_compatibility,
+                    "validity_reason": validity.reason,
+                }
             )
+            rows.append(row)
     return rows
 
 

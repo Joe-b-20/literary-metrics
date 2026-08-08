@@ -28,12 +28,14 @@ _WORD_NUMBER_BODY = (
 
 _CHAPTER_HEADING_RE = re.compile(
     r"^\s*(?:"
-    # Digits, roman glyphs, or word numbers ("Chapter One").
+    # Digits, roman glyphs, or word numbers ("Chapter One", "Stave Two").
     rf"chapter\s+([0-9ivxlcdm]+|{_WORD_NUMBER_BODY})"
     # Require "ch." or "ch " — never bare "ch" glued to letters ("Child").
     rf"|ch\.\s*([0-9]+|{_WORD_NUMBER_BODY})"
     rf"|ch\s+([0-9]+|{_WORD_NUMBER_BODY})"
-    r"|(book|part|stave)\s+([0-9ivxlcdm]+)"
+    # Book/Part/Stave with digits, roman, OR word numbers ("STAVE ONE.").
+    # Word numbers matter: Dickens-style stave labels are not roman numerals.
+    rf"|(book|part|stave)\s+([0-9ivxlcdm]+|{_WORD_NUMBER_BODY})"
     r"|prologue|epilogue|introduction|afterword|interlude|appendix"
     r"|前言|章节|第\s*[0-9一二三四五六七八九十百千]+\s*章"
     r")\b",
@@ -176,6 +178,8 @@ _KIND_FROM_LABEL = [
     (re.compile(r"interlude", re.I), StructuralKind.INTERLUDE),
     (re.compile(r"appendix", re.I), StructuralKind.APPENDIX),
     (re.compile(r"^(book|part)\b", re.I), StructuralKind.PART),
+    # Stave / canto / etc. are chapter-level literary divisions, not parts.
+    (re.compile(r"^stave\b|^canto\b", re.I), StructuralKind.CHAPTER),
     (re.compile(r"^chapter\b|^ch\.?\b", re.I), StructuralKind.CHAPTER),
     (re.compile(r"^\s*\d+\s+\S", re.I), StructuralKind.CHAPTER),
 ]
@@ -444,6 +448,10 @@ def _looks_like_numbered_section(text: str) -> bool:
         return False
     if _LICENSE_CLAUSE_RE.match(stripped) or _GUTENBERG_LICENSE_TITLE_RE.search(stripped):
         return False
+    # Author initials / signature lines ("C. D.", "J. R. R.") share the roman
+    # character class with real numerals; never treat them as chapter titles.
+    if re.fullmatch(r"(?:[A-Za-z]\.\s*)+[A-Za-z]\.?", stripped):
+        return False
     # Bare chapter numbers used as nav labels ("1", "12") or roman ("I", "II").
     if re.fullmatch(r"[0-9]{1,4}", stripped):
         return True
@@ -562,7 +570,11 @@ def _kind_from_title(title: str | None) -> StructuralKind:
     for pattern, kind in _KIND_FROM_LABEL:
         if pattern.search(stripped):
             return kind
-    if _looks_like_numbered_section(stripped) or _looks_like_allcaps_section_title(stripped):
+    # Explicit chapter/stave/part cues (incl. word-number forms) before the
+    # weaker ALL-CAPS heuristic — "STAVE ONE." must not depend on shout-case.
+    if _CHAPTER_HEADING_RE.match(stripped) or _looks_like_numbered_section(stripped):
+        return StructuralKind.CHAPTER
+    if _looks_like_allcaps_section_title(stripped):
         return StructuralKind.CHAPTER
     # Short unlabeled titles without chapter cues stay neutral.
     if len(stripped) < 80:
@@ -791,11 +803,12 @@ def _anchor_split_pieces(
             bool(_CHAPTER_HEADING_RE.match(title)) or _looks_like_numbered_section(title)
         )
 
-    # When a document has both real chapter anchors (Stave I, Chapter N, …)
-    # and caption-like illustration/crosshead anchors, keep ONLY the strong
-    # chapter labels as split points. Otherwise illustration captions
-    # ("Marley's Ghost", "Scrooge's Third Visitor") fragment literary body
-    # into orphan neutral sections (Christmas Carol / Ulysses failure mode).
+    # When a document has both real chapter anchors (Stave One, Chapter N, …)
+    # and caption-like illustration/crosshead / subtitle anchors, keep ONLY
+    # the strong chapter labels as split points. Otherwise illustration
+    # captions ("Marley's Ghost") and section subtitles ("THE FIRST OF THE
+    # THREE SPIRITS") steal the body from the real stave/chapter boundary
+    # (Christmas Carol / Ulysses failure mode).
     strong_ordered = [
         (pt, idx)
         for pt, idx in ordered
@@ -805,8 +818,19 @@ def _anchor_split_pieces(
     ]
     if len(strong_ordered) >= 2:
         ordered = strong_ordered
-    elif len(ordered) >= 3 and len(strong_ordered) < 2:
-        # Zero or one real chapter label among many anchors → illustration /
+    elif len(strong_ordered) == 1 and len(ordered) >= 3:
+        # One real chapter cue drowned in caption/subtitle anchors: still
+        # prefer heading-based splitting so a lone "STAVE ONE." is recovered
+        # from the body Hn rather than from a caption-dominated anchor list.
+        logger.debug(
+            "Rejecting anchor split for %s: only 1 strong chapter label "
+            "among %d anchors (illustration/crosshead-dominated)",
+            bundle.spine_item.href,
+            len(ordered),
+        )
+        return None
+    elif len(ordered) >= 3 and len(strong_ordered) == 0:
+        # Zero real chapter labels among many anchors → illustration /
         # crosshead cluster. Fall back to heading-based / file-level splitting
         # rather than inventing fake chapter boundaries from captions.
         logger.debug(

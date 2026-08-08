@@ -807,8 +807,22 @@ def _chapter_structure_gate(
     sections: list[Section],
     chapters: list[Chapter],
     book: Book,
+    nav_labels: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate chapter-linkage integrity for downstream confidence gating."""
+    """Evaluate chapter-linkage integrity for downstream confidence gating.
+
+    Coverage (how much literary text is linked to chapters) is necessary but
+    not sufficient. Topological checks compare reconstructed chapter titles
+    against nav/TOC and in-body strong-heading evidence without treating any
+    single source as ground truth.
+    """
+    from book_analyzer.epub.structure import (
+        _CHAPTER_HEADING_RE,
+        _label_looks_like_chapter,
+        _looks_like_illustration_label,
+        _looks_like_numbered_section,
+    )
+
     analysis_sentences = [s for s in book.sentences if s.included_in_analysis]
     n_sent = len(analysis_sentences)
     n_with_chapter = sum(1 for s in analysis_sentences if s.chapter_id)
@@ -857,6 +871,94 @@ def _chapter_structure_gate(
         or (s.boundary_reason or "") == "internal_heading_split"
     )
 
+    # --- Topological evidence (nav/TOC + body strong headings) ---
+    def _is_strong_label(label: str | None) -> bool:
+        if not label:
+            return False
+        text = label.strip()
+        if _looks_like_illustration_label(text):
+            return False
+        return bool(_CHAPTER_HEADING_RE.match(text) or _looks_like_numbered_section(text))
+
+    nav_strong = [
+        lab.strip()
+        for lab in (nav_labels or [])
+        if lab and _is_strong_label(lab) and _label_looks_like_chapter(lab)
+    ]
+    # Deduplicate while preserving order (TOC often repeats stave + subtitle).
+    seen_nav: set[str] = set()
+    expected_strong_headings: list[str] = []
+    for lab in nav_strong:
+        key = lab.casefold()
+        if key in seen_nav:
+            continue
+        seen_nav.add(key)
+        expected_strong_headings.append(lab)
+
+    reconstructed_strong = [
+        (c.title or "").strip()
+        for c in chapters
+        if c.title and _is_strong_label(c.title)
+    ]
+    expected_set = {t.casefold() for t in expected_strong_headings}
+    reconstructed_set = {t.casefold() for t in reconstructed_strong}
+    unmatched_nav = [t for t in expected_strong_headings if t.casefold() not in reconstructed_set]
+    unmatched_reconstructed = [
+        t for t in reconstructed_strong if expected_strong_headings and t.casefold() not in expected_set
+    ]
+    # Body heading evidence: section titles that look like strong chapter cues.
+    body_strong = [
+        (s.title or "").strip()
+        for s in sections
+        if s.title and _is_strong_label(s.title)
+    ]
+    heading_boundary_hits = sum(
+        1
+        for c in chapters
+        if (c.boundary_reason or "")
+        in {"internal_heading_split", "anchor_split", "multi_file_chapter_continuation"}
+        and c.title
+        and _is_strong_label(c.title)
+    )
+    # Monotonic numbering: extract trailing numerals / word-numbers when present.
+    import re as _re
+
+    _num_re = _re.compile(
+        r"(?:chapter|stave|book|part|ch\.?)\s+"
+        r"([0-9]+|i{1,3}|iv|v|vi{0,3}|ix|x{0,3}|one|two|three|four|five|six|"
+        r"seven|eight|nine|ten|eleven|twelve)",
+        _re.I,
+    )
+    _word_to_n = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+        "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+        "i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7,
+        "viii": 8, "ix": 9, "x": 10, "xi": 11, "xii": 12,
+    }
+
+    def _heading_number(title: str) -> int | None:
+        m = _num_re.search(title or "")
+        if not m:
+            return None
+        token = m.group(1).lower()
+        if token.isdigit():
+            return int(token)
+        return _word_to_n.get(token)
+
+    nums = [n for n in (_heading_number(c.title or "") for c in chapters) if n is not None]
+    numbering_monotonic = all(nums[i] < nums[i + 1] for i in range(len(nums) - 1)) if len(nums) >= 2 else True
+
+    topology = {
+        "expected_strong_heading_count": len(expected_strong_headings),
+        "reconstructed_strong_heading_count": len(reconstructed_strong),
+        "unmatched_strong_nav_headings": unmatched_nav[:20],
+        "unmatched_strong_reconstructed_headings": unmatched_reconstructed[:20],
+        "body_strong_heading_count": len(body_strong),
+        "heading_to_boundary_correspondence": heading_boundary_hits,
+        "numbering_monotonic": numbering_monotonic,
+        "numbering_sequence": nums,
+    }
+
     reasons: list[str] = []
     if n_sent > 0 and len(chapters) >= 1 and null_frac > 0.20:
         reasons.append("high_null_chapter_id_fraction")
@@ -868,12 +970,30 @@ def _chapter_structure_gate(
         reasons.append("high_empty_chapter_rate")
     if n_sent > 0 and len(chapters) == 0 and chapter_like_sections >= 2:
         reasons.append("zero_chapters_despite_chapter_candidates")
+    # Topological failures: strong nav evidence largely disagrees with reconstruction.
+    if (
+        len(expected_strong_headings) >= 3
+        and len(reconstructed_strong) >= 1
+        and len(unmatched_nav) / max(1, len(expected_strong_headings)) >= 0.5
+    ):
+        reasons.append("nav_strong_heading_mismatch")
+    if len(nums) >= 3 and not numbering_monotonic:
+        reasons.append("non_monotonic_chapter_numbering")
 
     if reasons:
         structure_status = "failed_structure"
     elif n_sent > 0 and len(chapters) == 0:
         structure_status = "unavailable"
-    elif null_frac > 0.05 or empty_rate > 0.10 or coverage_ratio < 0.85:
+    elif (
+        null_frac > 0.05
+        or empty_rate > 0.10
+        or coverage_ratio < 0.85
+        or (
+            len(expected_strong_headings) >= 2
+            and len(unmatched_nav) > 0
+            and len(unmatched_nav) / len(expected_strong_headings) >= 0.25
+        )
+    ):
         structure_status = "degraded"
     else:
         structure_status = "ok"
@@ -895,6 +1015,7 @@ def _chapter_structure_gate(
         "n_analysis_sentences": n_sent,
         "n_sentences_with_chapter_id": n_with_chapter,
         "n_chapter_like_sections": chapter_like_sections,
+        "topology": topology,
         "suggested_overall_confidence": overall,
         "chapter_level_claims": (
             "ok"
@@ -1078,8 +1199,16 @@ def _extraction_quality(
 
     structure_gate: dict[str, Any] = {}
     if book is not None:
+        nav_labels = [
+            str(p.label)
+            for p in (list(parsed.nav_points) + list(parsed.ncx_points))
+            if getattr(p, "label", None)
+        ]
         structure_gate = _chapter_structure_gate(
-            sections=sections, chapters=chapters, book=book
+            sections=sections,
+            chapters=chapters,
+            book=book,
+            nav_labels=nav_labels,
         )
         if structure_gate.get("structure_status") == "failed_structure":
             warnings.append(

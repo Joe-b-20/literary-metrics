@@ -260,8 +260,17 @@ def _collect_issues(per_book: dict[str, dict[str, Any]], corpus: dict[str, Any])
         for warning in book["source_coverage_warnings"]:
             issues["suspicious_extraction"].append(f"{book_id}: {warning}")
         structure_status = book["structure"].get("structure_status")
-        if structure_status == "failed":
-            issues["suspicious_extraction"].append(f"{book_id}: structure_status=failed")
+        if structure_status in {"failed", "failed_structure"}:
+            issues["suspicious_extraction"].append(
+                f"{book_id}: structure_status={structure_status}"
+            )
+        topology = (book["structure"].get("topology") or {}) if isinstance(book.get("structure"), dict) else {}
+        unmatched = topology.get("unmatched_strong_nav_headings") or []
+        expected_n = topology.get("expected_strong_heading_count") or 0
+        if expected_n >= 3 and unmatched and len(unmatched) / expected_n >= 0.5:
+            issues["suspicious_extraction"].append(
+                f"{book_id}: topology nav mismatch unmatched={unmatched[:5]}"
+            )
         for stem in book["unavailable_analyses"]:
             issues["unavailable_analyses"].append(f"{book_id}/{stem}: unavailable")
         for stem in book["failed_analyses"]:
@@ -287,6 +296,12 @@ def _trust_gate(
     database: dict[str, Any],
     n_books_discovered: int,
 ) -> tuple[bool, list[str]]:
+    """Hard integrity blockers (duplicate IDs, corrupt artifacts, empty corpus).
+
+    Structural caveats and language-support gaps are tracked separately in
+    :func:`_readiness_model` — they must not be silently ignored, but they also
+    must not equate "structure uncertain" with "sentence metrics are garbage".
+    """
     blockers: list[str] = []
     if n_books_discovered == 0:
         blockers.append("no_books_discovered")
@@ -302,6 +317,161 @@ def _trust_gate(
     if database.get("present") and not database.get("available") and database.get("error"):
         blockers.append("catalog_open_failed")
     return len(blockers) == 0, blockers
+
+
+def _readiness_model(
+    per_book: dict[str, dict[str, Any]],
+    database: dict[str, Any],
+    corpus: dict[str, Any],
+    n_books_discovered: int,
+    *,
+    hard_blockers: list[str],
+) -> dict[str, Any]:
+    """Multi-scope readiness: ready / ready_with_caveats / not_ready.
+
+    ``trust_ready`` remains True only when overall readiness is ``ready``
+    (no hard blockers and no material caveats). Caveated corpora are
+    analytically useful but must not claim absolute release trust.
+    """
+    scopes: dict[str, dict[str, Any]] = {
+        "source_integrity": {"status": "ready", "caveats": []},
+        "text_integrity": {"status": "ready", "caveats": []},
+        "structure": {"status": "ready", "caveats": []},
+        "sentence_segmentation": {"status": "ready", "caveats": []},
+        "language_support": {"status": "ready", "caveats": []},
+        "core_measurements": {"status": "ready", "caveats": []},
+        "semantic_models": {"status": "ready", "caveats": []},
+        "book_report": {"status": "ready", "caveats": []},
+        "corpus_comparison": {"status": "ready", "caveats": []},
+    }
+    caveats: list[dict[str, Any]] = []
+
+    def _caveat(scope: str, code: str, detail: str, *, severity: str = "caveat") -> None:
+        entry = {"scope": scope, "code": code, "detail": detail, "severity": severity}
+        caveats.append(entry)
+        scopes[scope]["caveats"].append(entry)
+        if severity == "blocker":
+            scopes[scope]["status"] = "not_ready"
+        elif scopes[scope]["status"] == "ready":
+            scopes[scope]["status"] = "ready_with_caveats"
+
+    if n_books_discovered == 0:
+        _caveat("source_integrity", "no_books_discovered", "No books discovered", severity="blocker")
+
+    for book_id, book in per_book.items():
+        if book.get("corrupt_artifacts"):
+            _caveat(
+                "source_integrity",
+                "corrupt_artifacts",
+                f"{book_id}: {book['corrupt_artifacts'][:3]}",
+                severity="blocker",
+            )
+        if not book.get("sentence_ids_unique") or not book.get("paragraph_ids_unique"):
+            _caveat(
+                "text_integrity",
+                "duplicate_ids",
+                book_id,
+                severity="blocker",
+            )
+        if book.get("failed_joins"):
+            _caveat(
+                "text_integrity",
+                "orphan_sentence_ids",
+                book_id,
+                severity="blocker",
+            )
+        st = (book.get("structure") or {}).get("structure_status")
+        if st in {"failed_structure", "failed"}:
+            _caveat(
+                "structure",
+                "structure_failed",
+                f"{book_id}: {st}",
+                severity="caveat",
+            )
+        elif st in {"degraded", "unavailable"}:
+            _caveat(
+                "structure",
+                "structure_degraded",
+                f"{book_id}: {st}",
+                severity="caveat",
+            )
+        topo = (book.get("structure") or {}).get("topology") or {}
+        unmatched = topo.get("unmatched_strong_nav_headings") or []
+        expected_n = int(topo.get("expected_strong_heading_count") or 0)
+        if expected_n >= 3 and unmatched and len(unmatched) / expected_n >= 0.4:
+            _caveat(
+                "structure",
+                "topology_nav_mismatch",
+                f"{book_id}: unmatched={unmatched[:5]}",
+                severity="caveat",
+            )
+        for stem in book.get("unavailable_analyses") or []:
+            if stem in {"sentiment", "emotions", "pos", "entities", "readability"}:
+                _caveat(
+                    "language_support",
+                    "analysis_unavailable",
+                    f"{book_id}/{stem}",
+                    severity="caveat",
+                )
+        for stem in book.get("failed_analyses") or []:
+            _caveat(
+                "core_measurements",
+                "analysis_failed",
+                f"{book_id}/{stem}",
+                severity="caveat",
+            )
+        emb = book.get("embeddings") or {}
+        for level, entry in emb.items():
+            if entry.get("available") and not entry.get("aligned", True):
+                _caveat(
+                    "semantic_models",
+                    "embedding_misaligned",
+                    f"{book_id}/{level}",
+                    severity="blocker",
+                )
+        if not book.get("report_present"):
+            _caveat(
+                "book_report",
+                "report_missing",
+                book_id,
+                severity="caveat",
+            )
+
+    if database.get("present") and not database.get("available") and database.get("error"):
+        _caveat(
+            "corpus_comparison",
+            "catalog_open_failed",
+            str(database.get("error")),
+            severity="blocker",
+        )
+    for axis, info in (corpus.get("axes") or {}).items():
+        if info.get("error"):
+            _caveat(
+                "corpus_comparison",
+                "axis_error",
+                f"{axis}: {info['error']}",
+                severity="caveat",
+            )
+
+    if hard_blockers or any(s["status"] == "not_ready" for s in scopes.values()):
+        overall = "not_ready"
+    elif caveats:
+        overall = "ready_with_caveats"
+    else:
+        overall = "ready"
+
+    return {
+        "overall": overall,
+        "scopes": scopes,
+        "caveats": caveats,
+        "definition": (
+            "ready: no known blocker makes the resulting analysis materially "
+            "misleading as a whole. ready_with_caveats: core integrity holds "
+            "but one or more scopes (structure, language support, reports, …) "
+            "have machine-readable limitations. not_ready: hard integrity "
+            "failure (duplicate IDs, corrupt artifacts, empty corpus, …)."
+        ),
+    }
 
 
 def build_validation_summary(output_dir: Path | str | OutputLayout) -> dict[str, Any]:
@@ -357,7 +527,42 @@ def build_validation_summary(output_dir: Path | str | OutputLayout) -> dict[str,
     database_section = _database_section(layout)
     corpus_section = _corpus_section(layout)
     issues = _collect_issues(per_book, corpus_section)
-    trust_ready, trust_blockers = _trust_gate(per_book, database_section, n_discovered)
+    trust_ready_integrity, trust_blockers = _trust_gate(
+        per_book, database_section, n_discovered
+    )
+    readiness = _readiness_model(
+        per_book,
+        database_section,
+        corpus_section,
+        n_discovered,
+        hard_blockers=trust_blockers,
+    )
+    # Absolute boolean: only fully ready corpora (no caveats) are trust_ready.
+    trust_ready = trust_ready_integrity and readiness["overall"] == "ready"
+
+    try:
+        from book_analyzer.validation.sanity import run_corpus_sanity
+
+        sanity = run_corpus_sanity(layout)
+        if sanity.get("anomalies"):
+            for anom in sanity["anomalies"][:50]:
+                issues.setdefault("corpus_inconsistencies", []).append(
+                    f"sanity:{anom.get('code')}:{anom.get('book_id')}:{anom.get('detail')}"
+                )
+            readiness["caveats"].append(
+                {
+                    "scope": "core_measurements",
+                    "code": "sanity_anomalies",
+                    "detail": f"{sanity.get('n_anomalies')} anomaly(ies)",
+                    "severity": "caveat",
+                }
+            )
+            if readiness["overall"] == "ready":
+                readiness["overall"] = "ready_with_caveats"
+            trust_ready = trust_ready_integrity and readiness["overall"] == "ready"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Corpus sanity checks failed: %s", exc)
+        sanity = {"ok": False, "error": str(exc)}
 
     major_warnings: list[str] = []
     if issues["invalid_ids_or_joins"]:
@@ -370,8 +575,11 @@ def build_validation_summary(output_dir: Path | str | OutputLayout) -> dict[str,
         major_warnings.append(f"{len(issues['missing_artifacts'])} expected artifact(s) missing")
     if run_section.get("n_failures"):
         major_warnings.append(f"last run recorded {run_section['n_failures']} stage failure(s)")
-    if not trust_ready:
-        major_warnings.append(f"trust_ready=False: {', '.join(trust_blockers)}")
+    if readiness["overall"] != "ready":
+        major_warnings.append(
+            f"readiness={readiness['overall']}: "
+            + ", ".join(trust_blockers or [c["code"] for c in readiness["caveats"][:8]])
+        )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -390,6 +598,8 @@ def build_validation_summary(output_dir: Path | str | OutputLayout) -> dict[str,
         "major_warnings": major_warnings,
         "trust_ready": trust_ready,
         "trust_blockers": trust_blockers,
+        "readiness": readiness,
+        "sanity": sanity,
     }
 
 

@@ -1099,6 +1099,30 @@ code {
   z-index: 1;
 }
 
+.heatmap__cell--unavailable {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 3px,
+    rgba(22, 27, 34, 0.12) 3px,
+    rgba(22, 27, 34, 0.12) 5px
+  );
+}
+
+.heatmap__unavailable-swatch {
+  width: 0.85rem;
+  height: 0.85rem;
+  border-radius: var(--radius-sm);
+  background: var(--chart-heatmap-unavailable, #c5c9d0);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 2px,
+    rgba(22, 27, 34, 0.15) 2px,
+    rgba(22, 27, 34, 0.15) 3px
+  );
+}
+
 .heatmap__legend {
   display: flex;
   align-items: center;

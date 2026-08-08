@@ -32,6 +32,7 @@
   --chart-heatmap-low: #e8ebf0;
   --chart-heatmap-mid: #6aa8a0;
   --chart-heatmap-high: #1a6b63;
+  --chart-heatmap-unavailable: #c5c9d0;
 
   --body-wash-top: #f2f4f7;
   --body-wash-bottom: #e2e6ec;

@@ -107,6 +107,8 @@ def check_structure(extraction_report: dict[str, Any] | None) -> dict[str, Any]:
         "chapter_sentence_coverage_ratio": gate.get("chapter_sentence_coverage_ratio"),
         "chapter_vs_sentence_char_ratio": gate.get("chapter_vs_sentence_char_ratio"),
         "null_chapter_id_fraction": gate.get("null_chapter_id_fraction"),
+        "topology": gate.get("topology") or {},
+        "structure_failure_reasons": gate.get("structure_failure_reasons") or [],
         "available": True,
     }
 
