@@ -970,28 +970,36 @@ def _chapter_structure_gate(
         reasons.append("high_empty_chapter_rate")
     if n_sent > 0 and len(chapters) == 0 and chapter_like_sections >= 2:
         reasons.append("zero_chapters_despite_chapter_candidates")
-    # Topological failures: strong nav evidence largely disagrees with reconstruction.
+    # Topological failures: require both weak coverage *and* a large shortfall
+    # in reconstructed strong headings vs nav evidence. Title-string mismatches
+    # alone (common when TOC labels differ from body headings) must not fail a
+    # book that already has high sentence→chapter coverage — EPUB nav is
+    # evidence, not ground truth.
+    expected_n = len(expected_strong_headings)
+    recon_n = len(reconstructed_strong)
     if (
-        len(expected_strong_headings) >= 3
-        and len(reconstructed_strong) >= 1
-        and len(unmatched_nav) / max(1, len(expected_strong_headings)) >= 0.5
+        expected_n >= 5
+        and coverage_ratio < 0.75
+        and recon_n < max(2, int(0.5 * expected_n))
     ):
-        reasons.append("nav_strong_heading_mismatch")
-    if len(nums) >= 3 and not numbering_monotonic:
+        reasons.append("nav_strong_heading_shortfall")
+    if len(nums) >= 3 and not numbering_monotonic and coverage_ratio < 0.85:
         reasons.append("non_monotonic_chapter_numbering")
 
     if reasons:
         structure_status = "failed_structure"
     elif n_sent > 0 and len(chapters) == 0:
+        # Poetry / essays / continuous prose: zero chapters is a valid
+        # representation (neutral sections), not a hard failure.
         structure_status = "unavailable"
     elif (
         null_frac > 0.05
         or empty_rate > 0.10
         or coverage_ratio < 0.85
         or (
-            len(expected_strong_headings) >= 2
-            and len(unmatched_nav) > 0
-            and len(unmatched_nav) / len(expected_strong_headings) >= 0.25
+            expected_n >= 5
+            and recon_n < max(2, int(0.75 * expected_n))
+            and coverage_ratio < 0.95
         )
     ):
         structure_status = "degraded"
