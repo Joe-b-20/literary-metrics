@@ -67,7 +67,6 @@ def run_corpus_sanity(output_dir: Path | str | OutputLayout) -> dict[str, Any]:
                 for key in (
                     "chapter_sentence_coverage_ratio",
                     "null_chapter_id_fraction",
-                    "chapter_vs_sentence_char_ratio",
                     "empty_chapter_rate",
                 ):
                     val = gate.get(key)
@@ -79,6 +78,17 @@ def run_corpus_sanity(output_dir: Path | str | OutputLayout) -> dict[str, Any]:
                                 "detail": f"{key}={val}",
                             }
                         )
+                # chapter_vs_sentence_char_ratio can exceed 1.0 slightly because
+                # chapter bodies include headings/titles not present as sentences.
+                cvs = gate.get("chapter_vs_sentence_char_ratio")
+                if isinstance(cvs, (int, float)) and (cvs < -1e-9 or cvs > 1.15):
+                    anomalies.append(
+                        {
+                            "book_id": book_id,
+                            "code": "structure_ratio_out_of_range",
+                            "detail": f"chapter_vs_sentence_char_ratio={cvs}",
+                        }
+                    )
             except Exception as exc:  # noqa: BLE001
                 anomalies.append(
                     {"book_id": book_id, "code": "extraction_report_unreadable", "detail": str(exc)}
