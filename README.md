@@ -128,6 +128,10 @@ book-analyzer report --rebuild --book some_book_id
 
 # List EPUBs that would be analyzed
 book-analyzer discover
+
+# Inspect existing outputs for trust/quality issues (never recomputes analyses)
+book-analyzer validate
+book-analyzer validate --output ./outputs --book some_book_id
 ```
 
 ## Configuration
@@ -142,6 +146,7 @@ Illustrative layout (see `docs/schemas.md` for fields):
 outputs/
   run_manifest.json
   run_summary.json
+  validation_summary.json        # written by `book-analyzer validate` / after every run
   catalog.duckdb                 # when catalog stage is enabled
   corpus/
     corpus_report.html
@@ -196,7 +201,7 @@ Language is detected per book. Language-independent structural measurements alwa
 |--------|-------------|
 | “Could not auto-discover an EPUB folder” | Pass `--input PATH` or create `epub_books/` |
 | Charts blank offline | Ensure `report/assets/plotly.min.js` exists (`pip install plotly`, then `book-analyzer report --rebuild`) |
-| Pipeline “not wired” message | Analysis modules may still be under construction; discovery + report rebuild still run |
+| Unsure whether outputs are trustworthy | Run `book-analyzer validate` — it flags missing/corrupt artifacts, join failures, misaligned embeddings, and unavailable analyses without recomputing anything |
 | Out of memory on embeddings | Lower batch size in config; use CPU-friendly models |
 | Resume not skipping | Use matching config/models/schema; or `--force` to redo |
 

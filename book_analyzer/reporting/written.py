@@ -521,7 +521,9 @@ def _section_pacing(
             paragraphs.append(
                 f"{CAUTION['measure']} a pacing trajectory (`{score_col}`) with "
                 f"mean {_fmt_num(s.mean(), 3)}. Component columns present: "
-                + ", ".join(f"`{c}`" for c in pacing.columns if c.endswith("_component") or c.startswith("pacing_"))
+                + ", ".join(
+                    f"`{c}`" for c in pacing.columns if c.startswith("component__") or c.startswith("pacing_")
+                )
                 + "."
             )
             # Dense / sparse regions
@@ -714,15 +716,27 @@ def _section_syntax(
     profile: Mapping[str, Any],
 ) -> WrittenSection:
     syntax = as_dataframe(coalesce_data(tables.get("syntax"), findings.get("syntax")))
-    lexical = as_dataframe(coalesce_data(tables.get("lexical"), findings.get("lexical")))
-    fingerprint = findings.get("stylistic_fingerprint") or profile.get("stylistic_fingerprint") or {}
+    # analyze_lexical has no bare "sentence" frame — ttr/mtld/hapax live only in
+    # the "lexical_diversity" sidecar (lexical_diversity.parquet), never in a
+    # "lexical" table.
+    lexical = as_dataframe(coalesce_data(tables.get("lexical_diversity"), findings.get("lexical")))
+    fingerprint = (
+        findings.get("stylistic_fingerprint")
+        or profile.get("stylistic_fingerprint")
+        or findings.get("fingerprint")
+        or profile.get("fingerprint")
+        or {}
+    )
 
     paragraphs: list[str] = []
     bullets: list[str] = []
     available = True
 
     if not syntax.empty:
-        for col in ("mean_dependency_depth", "clause_density", "syntactic_complexity", "mean_sentence_length"):
+        # pos_syntax.py's sentence-level columns are "dep_tree_depth_mean" and
+        # "clause_density" (not "mean_dependency_depth"/"syntactic_complexity",
+        # which never appear anywhere in the pipeline).
+        for col in ("dep_tree_depth_mean", "clause_density", "mean_sentence_length"):
             if col in syntax.columns:
                 bullets.append(f"`{col}` mean: {_fmt_num(syntax[col].mean(), 3)}.")
         paragraphs.append(
@@ -931,10 +945,10 @@ def _section_cross_signal(
             if "n_signals" in ranked.columns:
                 ranked = ranked.sort_values("n_signals", ascending=False)
             for _, row in ranked.head(10).iterrows():
-                signals = row.get("signals")
+                signals = _parse_maybe_json(row.get("signals"))
                 if signals is not None and hasattr(signals, "__iter__") and not isinstance(signals, (str, bytes)):
                     signals = list(signals)
-                loc = row.get("chapter_id") or row.get("position")
+                loc = _clean_scalar(row.get("chapter_id")) or _clean_scalar(row.get("position"))
                 sid = row.get("sentence_id")
                 desc = row.get("explanation") or "Multiple measured signals changed together."
                 bullets.append(f"At `{loc}` (`{sid}`): {desc} (signals: {signals}).")
@@ -1249,6 +1263,29 @@ def _filter_evidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         cleaned.append(row)
     return cleaned
+
+
+def _clean_scalar(value: Any) -> Any:
+    """Return *value*, or ``None`` for a float NaN (avoids literal "nan" text).
+
+    Pandas represents a missing ``chapter_id`` as ``float('nan')``, which is
+    truthy in Python (``nan or fallback`` evaluates to ``nan``, not
+    ``fallback``) — so a bare ``row.get("chapter_id") or row.get("position")``
+    would render the literal string ``"nan"`` instead of falling through.
+    """
+    if isinstance(value, float) and value != value:  # noqa: PLR0124 - NaN check without importing math
+        return None
+    return value
+
+
+def _parse_maybe_json(value: Any) -> Any:
+    """Parse a JSON-stringified list/dict cell (parquet round-trip artifact)."""
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return value
+    return value
 
 
 def _dedupe_lines(lines: Sequence[str]) -> list[str]:

@@ -9,6 +9,7 @@ from typing import Any
 
 import typer
 from rich.console import Console
+from rich.panel import Panel
 from rich.table import Table
 
 from book_analyzer import __schema_version__, __version__
@@ -352,6 +353,123 @@ def discover(
     console.print(f"Total: {len(epubs)}")
 
 
+@cli.command("validate")
+def validate(
+    output_dir: Path | None = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Outputs directory to inspect (default: ./outputs).",
+    ),
+    book: list[str] | None = typer.Option(
+        None,
+        "--book",
+        "-b",
+        help="Limit the printed report to specific book_id(s) (repeatable). "
+        "The full corpus is still scanned; this only filters display.",
+    ),
+) -> None:
+    """Inspect existing outputs and report trust/quality issues.
+
+    Never recomputes analyses — only reads what is already on disk (parquet,
+    JSON, the DuckDB catalog when present) and writes/refreshes
+    ``outputs/validation_summary.json``. Exits non-zero when critical issues
+    make the outputs untrustworthy (``trust_ready`` is False).
+    """
+    from book_analyzer.validation.summary import write_validation_summary
+
+    out_dir = (output_dir or _default_output()).expanduser().resolve()
+    if not out_dir.exists():
+        console.print(f"[red]Output directory not found: {out_dir}[/red]")
+        raise typer.Exit(2)
+
+    summary = write_validation_summary(out_dir)
+    _print_validation_summary(summary, book_filter=book)
+    raise typer.Exit(0 if summary.get("trust_ready") else 1)
+
+
+def _print_validation_summary(summary: dict[str, Any], *, book_filter: list[str] | None = None) -> None:
+    wanted = {b.strip().lower() for b in (book_filter or []) if str(b).strip()}
+
+    def _keep(entry: str) -> bool:
+        if not wanted:
+            return True
+        return any(w in entry.lower() for w in wanted)
+
+    overview = Table(title="Validation overview")
+    overview.add_column("Metric")
+    overview.add_column("Value")
+    for key in ("books_discovered", "books_extracted", "books_with_reports"):
+        overview.add_row(key, str(summary.get(key)))
+    overview.add_row("trust_ready", str(summary.get("trust_ready")))
+    console.print(overview)
+
+    if summary.get("trust_blockers"):
+        console.print(
+            Panel(
+                "\n".join(f"- {b}" for b in summary["trust_blockers"]),
+                title="[bold red]Trust blockers[/bold red]",
+                border_style="red",
+            )
+        )
+
+    issues: dict[str, list[str]] = summary.get("issues") or {}
+    section_titles = {
+        "missing_artifacts": "Missing artifacts",
+        "corrupt_artifacts": "Corrupt parquet/JSON",
+        "invalid_ids_or_joins": "Invalid IDs / join failures",
+        "missing_embeddings": "Missing/misaligned embeddings",
+        "suspicious_extraction": "Suspicious extraction",
+        "unavailable_analyses": "Unavailable/failed analyses",
+        "stale_cache_hints": "Stale cache hints",
+        "report_problems": "Report problems",
+        "corpus_inconsistencies": "Corpus inconsistencies",
+    }
+    any_issue = False
+    for key, title in section_titles.items():
+        entries = [e for e in issues.get(key) or [] if _keep(e)]
+        if not entries:
+            continue
+        any_issue = True
+        table = Table(title=f"{title} ({len(entries)})")
+        table.add_column("Detail")
+        for entry in entries[:50]:
+            table.add_row(entry)
+        if len(entries) > 50:
+            table.add_row(f"… and {len(entries) - 50} more (see validation_summary.json)")
+        console.print(table)
+
+    if not any_issue:
+        console.print("[green]No issues found in the areas checked.[/green]")
+
+    db = summary.get("database") or {}
+    if db.get("present"):
+        db_table = Table(title="Database (catalog.duckdb)")
+        db_table.add_column("Table")
+        db_table.add_column("Rows")
+        for name, count in (db.get("tables") or {}).items():
+            db_table.add_row(name, str(count))
+        console.print(db_table)
+    elif not wanted:
+        console.print("[yellow]No catalog.duckdb found (catalog stage disabled or not yet run).[/yellow]")
+
+    corpus = summary.get("corpus") or {}
+    if corpus.get("axes") and not wanted:
+        axes_table = Table(title="Corpus comparison axes")
+        axes_table.add_column("Axis")
+        axes_table.add_column("Books")
+        axes_table.add_column("Off-diagonal non-NaN fraction")
+        for axis, info in corpus["axes"].items():
+            frac = info.get("off_diagonal_non_nan_fraction")
+            axes_table.add_row(axis, str(info.get("n_books")), f"{frac:.3f}" if isinstance(frac, float) else "n/a")
+        console.print(axes_table)
+
+    for warning in summary.get("major_warnings") or []:
+        console.print(f"[yellow]! {warning}[/yellow]")
+
+    console.print(f"Full report: {Path(summary['output_dir']) / 'validation_summary.json'}")
+
+
 def _resolve_pipeline():
     """Return a corpus runner if sibling agents have wired the pipeline."""
     candidates = [
@@ -394,7 +512,7 @@ def _print_summary(summary: dict[str, Any] | None) -> None:
     console.print(table)
 
 
-_SUBCOMMANDS = {"analyze", "report", "discover"}
+_SUBCOMMANDS = {"analyze", "report", "discover", "validate"}
 
 
 def _normalize_argv(argv: list[str] | None = None) -> list[str]:

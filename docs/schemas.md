@@ -156,9 +156,14 @@ Documented by `build_extraction_quality_payload`:
 |----------|-------------|
 | `corpus/corpus_report.html` | Collection HTML |
 | `corpus/book_index.html` | Alias / index entry |
-| `corpus/book_comparisons.parquet` | Pairwise scores (`book_a`, `book_b`, `score`, `metric`) |
-| `corpus/book_fingerprints.parquet` | One row per book × fingerprint dims |
-| `corpus/topic_comparisons.parquet` | Topic overlap |
+| `corpus/book_comparisons.parquet` | Pairwise scores (`book_a`, `book_b`, `resemblance_type`, `score`, `weighted_score`) |
+| `corpus/book_fingerprints.parquet` | One row per book × raw fingerprint dims (`fp_<dimension name>`), name-aligned |
+| `corpus/fingerprint_normalized.parquet` | One row per book × corpus-z-scored fingerprint dims (`fp_<dimension name>`); used for the stylistic axis, NaN where unavailable |
+| `corpus/corpus_topics.json` | Shared corpus-level topic catalog: `id`, `label`, `terms`, `size`, `representative_ids` |
+| `corpus/topic_histograms.parquet` | Book × shared-topic share columns (`book_id`, `topic_<id>`, …); same dimensionality for every book |
+| `corpus/topic_comparisons.parquet` | Real book-vs-book topic overlap (Bhattacharyya coefficient) derived from `topic_histograms.parquet` |
+| `corpus/corpus_topic_model_meta.json` | Backend, n_topics, n_docs, per-book sampling counts, sampling strategy, limitations |
+| `corpus/compare_meta.json` | Compare-stage meta: `axis_availability` (pairs available per resemblance axis), fingerprint normalization notes |
 | `corpus/clusters.json` | Cluster membership |
 | `corpus/outliers.json` | Flagged books |
 | `corpus/nearest_neighbors.json` | Neighbor lists per book |

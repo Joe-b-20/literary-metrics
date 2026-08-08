@@ -21,20 +21,34 @@ from book_analyzer.text.normalize import NormalizeOptions, normalize_text
 
 logger = logging.getLogger(__name__)
 
-# Sentence boundary: terminal punctuation followed by whitespace and a capital
-# or opening quote. Conservative — prefers under-segmentation over damage.
+# Sentence boundary: terminal punctuation, optional closing quotes/brackets
+# (kept with the sentence that precedes them), then whitespace and a capital
+# (including Latin-1 supplement accented capitals), digit, or opening quote.
+# Conservative — prefers under-segmentation over damage. Group 1 captures the
+# closing-quote run so callers can attach it to the *preceding* sentence
+# instead of losing it in the separator.
 _SENTENCE_SPLIT_RE = re.compile(
-    r'(?<=[.!?…])(?=["\'”’)\]]*)\s+(?=["\'“‘(\[]*[A-Z0-9“‘"])'
+    r'(?<=[.!?…])(["\'”’)\]]*)\s+(?=["\'“‘(\[]*[A-ZÀ-ÖØ-Þ0-9“‘"])'
 )
 
-# Abbreviations / initials that should not trigger sentence splits when
-# followed by a capital. Single-letter initials (``A. B. Crowne``) are included
-# because the boundary regex would otherwise over-segment them.
+# Known abbreviations that should not trigger sentence splits when followed by
+# a capital. Bare single letters are handled separately by ``_INITIAL_RE`` so
+# that pronoun "I." is never mistaken for an initial.
 _ABBREV_RE = re.compile(
     r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|approx|Dept|Univ|Inc|Ltd|Co|"
-    r"U\.S|U\.K|e\.g|i\.e|[A-Za-z])\.$",
+    r"U\.S|U\.K|e\.g|i\.e)\.$",
     re.IGNORECASE,
 )
+
+# "p.m." / "a.m." (and their upper-case forms) never end a sentence.
+_TIME_ABBREV_RE = re.compile(r"\b[ap]\.m\.$", re.IGNORECASE)
+
+# Single-capital-letter initials ("A. B. Crowne"). ``I`` is excluded so the
+# first-person pronoun ("…say I. All legs…") is never suppressed — a real
+# initial run is virtually always followed by another initial or a surname,
+# but the pronoun case is common enough (and costly enough to mis-merge) that
+# we conservatively always split on it.
+_INITIAL_RE = re.compile(r"(?<![A-Za-z])[A-HJ-Z]\.$")
 
 # Paragraph split on blank lines or Unicode paragraph separators (U+2029).
 _PARA_SPLIT_RE = re.compile(r"\n\s*\n+|\u2029+")
@@ -98,30 +112,71 @@ def _trim_block(chunk: str, offset: int) -> tuple[int, int, str] | None:
     return start, end, body
 
 
-def split_sentences(text: str) -> list[tuple[int, int, str]]:
+def _is_suppressed_boundary(lookback: str) -> bool:
+    """True when *lookback* (text just before a candidate split) is an
+    abbreviation, time marker, or single-letter initial rather than a real
+    sentence-ending word."""
+    return bool(
+        _ABBREV_RE.search(lookback)
+        or _TIME_ABBREV_RE.search(lookback)
+        or _INITIAL_RE.search(lookback)
+    )
+
+
+def _split_poetry_lines(text: str) -> list[tuple[int, int, str]]:
+    """Split *text* into one "sentence" per non-blank verse line.
+
+    Used as a fallback for poetry blocks where terminal punctuation is sparse
+    or absent, so an entire stanza doesn't collapse into one mega-sentence.
+    """
+    parts: list[tuple[int, int, str]] = []
+    start = 0
+    for match in re.finditer(r"\n", text):
+        line = text[start : match.start()]
+        if line.strip():
+            parts.append((start, match.start(), line))
+        start = match.end()
+    tail = text[start:]
+    if tail.strip():
+        parts.append((start, len(text), tail))
+    return parts
+
+
+def split_sentences(text: str, *, is_poetry: bool = False) -> list[tuple[int, int, str]]:
     """Split *text* into sentences with character offsets.
 
     Returns ``(start, end, sentence_text)`` tuples. Falls back to a single
     sentence when no reliable boundary is found. Empty / whitespace-only input
-    yields an empty list.
+    yields an empty list. When ``is_poetry`` is set, verse lines are used as
+    a sentence-boundary fallback when terminal punctuation doesn't yield more
+    than one segment (poetry often omits or sparsely uses terminal marks).
     """
     if not text or not text.strip():
         return []
 
-    # Fast path: no terminal punctuation → one sentence.
+    # Fast path: no terminal punctuation → one sentence, unless this is a
+    # poetry block with multiple lines (verse lines stand in for sentences).
     if not re.search(r"[.!?…]", text):
+        if is_poetry and "\n" in text:
+            line_parts = _split_poetry_lines(text)
+            if len(line_parts) > 1:
+                return line_parts
         return [(0, len(text), text)]
 
     parts: list[tuple[int, int, str]] = []
     start = 0
     for match in _SENTENCE_SPLIT_RE.finditer(text):
-        candidate = text[start : match.start()]
+        # Closing quotes/brackets (group 1) stay with the preceding sentence
+        # rather than being swallowed by the whitespace separator.
+        trailing_quotes = match.group(1) or ""
+        prev_end = match.start() + len(trailing_quotes)
+        candidate = text[start:prev_end]
         # Guard against abbreviation / initial false positives.
         lookback = text[max(0, match.start() - 20) : match.start()].rstrip()
-        if _ABBREV_RE.search(lookback):
+        if _is_suppressed_boundary(lookback):
             continue
         if candidate.strip():
-            parts.append((start, match.start(), candidate))
+            parts.append((start, prev_end, candidate))
         # match.end() already points past the separating whitespace.
         start = match.end()
 
@@ -130,6 +185,11 @@ def split_sentences(text: str) -> list[tuple[int, int, str]]:
         parts.append((start, len(text), remainder))
     elif not parts and text.strip():
         parts.append((0, len(text), text))
+
+    if is_poetry and len(parts) <= 1 and "\n" in text:
+        line_parts = _split_poetry_lines(text)
+        if len(line_parts) > 1:
+            return line_parts
 
     return parts
 
@@ -161,7 +221,9 @@ def segment_paragraph(
     prov.content_hash = content_hash(text)
 
     sentences: list[Sentence] = []
-    for s_idx, (s_start, s_end, s_text) in enumerate(split_sentences(text)):
+    for s_idx, (s_start, s_end, s_text) in enumerate(
+        split_sentences(text, is_poetry=is_poetry)
+    ):
         s_norm = normalize_text(s_text, ctx.normalize_options)
         s_prov = prov.model_copy(deep=True)
         if char_start is not None:

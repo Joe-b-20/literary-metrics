@@ -40,8 +40,16 @@ logger = get_logger(__name__)
 
 StageFn = Callable[..., StageResult]
 
-# Statuses that satisfy a StageSpec.depends_on requirement.
-_OK_DEP_STATUSES = frozenset({"success", "cached"})
+# Statuses that satisfy a StageSpec.depends_on requirement. ``partial`` and
+# ``unavailable`` count as satisfied so downstream stages (e.g. change_points
+# depending on sentiment/emotions) can still run in degraded form instead of
+# cascade-skipping whenever an upstream analysis was gated off or incomplete.
+_OK_DEP_STATUSES = frozenset({"success", "cached", "partial", "unavailable"})
+
+# Marker statuses that permit a relaxed cache-hit check (no artifact_globs
+# existence requirement) on resume, since these stages may legitimately
+# persist fewer/other artifacts than a fully-successful run would.
+_RELAXED_CACHE_STATUSES = frozenset({"partial", "unavailable"})
 
 
 class BookFilterError(ValueError):
@@ -279,7 +287,22 @@ class PipelineRunner:
             len(self.ctx.failures),
             len(self.ctx.duplicate_records),
         )
+        self._write_validation_summary_best_effort()
         return summary
+
+    def _write_validation_summary_best_effort(self) -> None:
+        """Inspect just-written outputs and refresh ``validation_summary.json``.
+
+        Best-effort: validation itself never recomputes analyses and must
+        never fail a run that otherwise completed. Any error here is logged
+        and swallowed.
+        """
+        try:
+            from book_analyzer.validation.summary import write_validation_summary
+
+            write_validation_summary(self.layout)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Post-run validation summary failed (non-fatal): %s", exc)
 
     # -------------------------------------------------------------- internals --
 
@@ -460,18 +483,24 @@ class PipelineRunner:
         )
 
         required = self._resolve_artifacts(spec, book_id)
-        if (
-            self.resume
-            and not self.force
-            and self.config.cache.enabled
-            and self.ctx.cache.is_complete(key, required_artifacts=required)
-        ):
+        check_cache = self.resume and not self.force and self.config.cache.enabled
+        marker_status: str | None = None
+        if check_cache:
+            marker = self.ctx.cache.load_marker(spec.key, book_id)
+            marker_status = marker.meta.get("status") if marker else None
+        # A prior partial/unavailable completion may legitimately be missing
+        # some of the stage's declared artifact_globs (e.g. a language-gated
+        # analysis only wrote a meta.json); relax the existence check so such
+        # stages resume from cache instead of recomputing every run.
+        relaxed = marker_status in _RELAXED_CACHE_STATUSES
+        check_required = None if relaxed else required
+        if check_cache and self.ctx.cache.is_complete(key, required_artifacts=check_required):
             logger.info("Cached skip %s / %s", book_id or "corpus", spec.key)
             return StageResult(
                 stage=spec.key,
                 book_id=book_id,
                 status="cached",
-                message="cache hit",
+                message=f"cache hit ({marker_status})" if relaxed else "cache hit",
                 artifacts={str(i): str(p) for i, p in enumerate(required)},
             )
 
@@ -506,21 +535,41 @@ class PipelineRunner:
             result.stage = spec.key
             result.book_id = book_id
             result.duration_sec = time.perf_counter() - t0
-            if result.status in {"success", "cached"} and self.config.cache.enabled:
-                arts = {k: Path(v) for k, v in result.artifacts.items()} or {
+            if (
+                result.status in {"success", "cached", "partial", "unavailable"}
+                and self.config.cache.enabled
+            ):
+                arts_raw = {k: Path(v) for k, v in result.artifacts.items()} or {
                     f"a{i}": p for i, p in enumerate(required)
                 }
-                missing_required = [p for p in required if not p.exists()]
-                if missing_required:
-                    logger.warning(
-                        "Stage %s reported %s but required artifacts missing; "
-                        "not marking cache complete: %s",
-                        spec.key,
-                        result.status,
-                        [str(p) for p in missing_required[:5]],
-                    )
+                # Defensive: only cache artifacts that are real, existing files.
+                # Handlers occasionally stash non-path values in ``artifacts``
+                # (e.g. a duplicate book_id); StageCache.mark_complete requires
+                # every declared artifact to exist, so silently drop anything
+                # that isn't an actual file rather than raising.
+                arts = {k: p for k, p in arts_raw.items() if isinstance(p, Path) and p.is_file()}
+                if result.status in {"success", "cached"}:
+                    missing_required = [p for p in required if not p.exists()]
+                    if missing_required:
+                        logger.warning(
+                            "Stage %s reported %s but required artifacts missing; "
+                            "not marking cache complete: %s",
+                            spec.key,
+                            result.status,
+                            [str(p) for p in missing_required[:5]],
+                        )
+                    else:
+                        self.ctx.cache.mark_complete(
+                            key, artifacts=arts, meta={"models": models, "status": result.status}
+                        )
                 else:
-                    self.ctx.cache.mark_complete(key, artifacts=arts, meta={"models": models})
+                    # partial/unavailable: cache whatever artifacts the handler
+                    # actually produced (often just a meta.json explaining the
+                    # degradation) so gated/incomplete stages don't recompute
+                    # on every resumed run; artifact_globs need not all exist.
+                    self.ctx.cache.mark_complete(
+                        key, artifacts=arts, meta={"models": models, "status": result.status}
+                    )
             return result
         except Exception as exc:  # noqa: BLE001
             duration = time.perf_counter() - t0

@@ -251,7 +251,15 @@ def sanitize_frame_for_parquet(frame: pd.DataFrame) -> pd.DataFrame:
                     return json.dumps(v, ensure_ascii=False, default=str)
             return v
 
-        out[col] = series.map(_cell)
+        # Build the replacement column explicitly as an object-dtype Series
+        # rather than via Series.map(). Pandas' default string-dtype
+        # inference (future.infer_string, on by default since pandas 3.0)
+        # kicks in on map()/apply() results that look string-like and
+        # silently rewrites our sentinel ``None`` cells as NaN, which then
+        # fails identity/type checks downstream (e.g. ``is None``).
+        out[col] = pd.Series(
+            [_cell(v) for v in series], index=series.index, dtype=object
+        )
     return out
 
 

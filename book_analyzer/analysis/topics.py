@@ -16,6 +16,11 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from book_analyzer.analysis._provenance import (
+    package_versions,
+    resolve_model_revision,
+)
+
 logger = logging.getLogger(__name__)
 
 BackendName = Literal["bertopic", "sklearn", "none"]
@@ -78,12 +83,28 @@ class TopicModelResult:
     prevalence_by_chapter: pd.DataFrame
     dynamics: dict[str, Any] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
+    embedding_model_name: str | None = None
+    embedding_model_revision: str | None = None
+    package_versions: dict[str, str | None] = field(default_factory=dict)
 
     def to_meta(self) -> dict[str, Any]:
+        if not self.available:
+            status = "unavailable"
+        elif self.meta.get("weak_evidence") or self.meta.get("short_input"):
+            # Fitted, but evidence was too weak for confident topics (short
+            # book/chapter, empty vocabulary, single weak cluster, ...).
+            status = "partial"
+        else:
+            status = "ok"
         return {
             "backend": self.backend,
+            "backend_package_version": self.package_versions.get(self.backend),
+            "embedding_model_name": self.embedding_model_name,
+            "embedding_model_revision": self.embedding_model_revision,
+            "package_versions": self.package_versions,
             "available": self.available,
             "reason": self.reason,
+            "status": status,
             "n_topics": len([t for t in self.topics if t.topic_id >= 0]),
             "n_assignments": len(self.assignments),
             **self.meta,
@@ -116,6 +137,13 @@ class TopicModeler:
         random_state: int = 42,
     ) -> None:
         self.embedding_model_name = embedding_model_name
+        self.embedding_model_revision = (
+            resolve_model_revision(embedding_model_name) if embedding_model_name else None
+        )
+        self.package_versions = {
+            "bertopic": package_versions(["bertopic"])["bertopic"],
+            "sklearn": package_versions(["scikit-learn"])["scikit-learn"],
+        }
         self.config = _coerce_config(config)
         self.random_state = random_state
         self.backend: BackendName
@@ -146,6 +174,13 @@ class TopicModeler:
                 )
 
         self._model: Any = None
+
+    def _provenance_kwargs(self) -> dict[str, Any]:
+        return {
+            "embedding_model_name": self.embedding_model_name,
+            "embedding_model_revision": self.embedding_model_revision,
+            "package_versions": self.package_versions,
+        }
 
     # ------------------------------------------------------------------ fit --
 
@@ -290,6 +325,7 @@ class TopicModeler:
             prevalence_by_chapter=prevalence,
             dynamics=dynamics,
             meta={"scope": scope, "min_topic_size": min_size},
+            **self._provenance_kwargs(),
         )
 
     def _fit_sklearn(
@@ -413,6 +449,7 @@ class TopicModeler:
             prevalence_by_chapter=prevalence,
             dynamics=dynamics,
             meta={"scope": scope, "k": k},
+            **self._provenance_kwargs(),
         )
 
     # ----------------------------------------------------------- helpers --
@@ -518,6 +555,7 @@ class TopicModeler:
             prevalence_by_chapter=prevalence_by_chapter(assignments),
             dynamics=topic_dynamics(assignments),
             meta={"weak_evidence": True, **(meta or {})},
+            **self._provenance_kwargs(),
         )
 
     def _empty_result(
@@ -540,6 +578,7 @@ class TopicModeler:
             prevalence_by_chapter=pd.DataFrame(),
             dynamics={},
             meta={"empty": True},
+            **self._provenance_kwargs(),
         )
 
 

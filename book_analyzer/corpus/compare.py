@@ -319,8 +319,10 @@ def _fingerprint_table(books: Sequence[BookFeatures]) -> pd.DataFrame:
     for b in books:
         row: dict[str, Any] = {"book_id": b.book_id, "n_words": b.n_words, "n_sentences": b.n_sentences}
         if b.fingerprint is not None:
+            names = b.meta.get("fingerprint_dim_names") if isinstance(b.meta, Mapping) else None
             for i, v in enumerate(np.asarray(b.fingerprint, dtype=float).ravel()):
-                row[f"fp_{i}"] = float(v)
+                label = names[i] if names and i < len(names) else str(i)
+                row[f"fp_{label}"] = float(v)
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -330,6 +332,7 @@ def book_features_from_artifacts(
     *,
     embedding: np.ndarray | None = None,
     fingerprint: Mapping[str, float] | np.ndarray | None = None,
+    fingerprint_dim_names: Sequence[str] | None = None,
     topic_shares: Mapping[int, float] | np.ndarray | None = None,
     emotion_series: Sequence[float] | None = None,
     pacing_series: Sequence[float] | None = None,
@@ -337,7 +340,20 @@ def book_features_from_artifacts(
     n_words: int = 0,
     n_sentences: int = 0,
 ) -> BookFeatures:
-    """Convenience constructor normalizing heterogeneous artifact inputs."""
+    """Convenience constructor normalizing heterogeneous artifact inputs.
+
+    ``fingerprint`` may be a raw ``np.ndarray`` that already carries ``NaN``
+    for dimensions unavailable on this book (e.g. corpus-wide z-scored
+    values, name-aligned across books). ``np.ndarray`` input is passed
+    through as-is by :func:`_as_1d` so those ``NaN`` placeholders survive;
+    only ``Mapping``/``Sequence`` input has missing values filtered out.
+    ``fingerprint_dim_names`` records the dimension name for each position so
+    downstream tables (:func:`_fingerprint_table`) can label columns by name
+    instead of by position.
+    """
+    meta: dict[str, Any] = {}
+    if fingerprint_dim_names:
+        meta["fingerprint_dim_names"] = list(fingerprint_dim_names)
     return BookFeatures(
         book_id=book_id,
         n_words=n_words,
@@ -348,7 +364,60 @@ def book_features_from_artifacts(
         emotion_arc=_as_1d(emotion_series),
         pacing_arc=_as_1d(pacing_series),
         lexical_vector=_as_1d(lexical),
+        meta=meta,
     )
+
+
+def zscore_by_name(
+    per_book_values: Mapping[str, Mapping[str, float | None]],
+) -> tuple[list[str], dict[str, np.ndarray]]:
+    """Corpus-wide per-dimension z-score, aligned by name across books.
+
+    Each named dimension is standardized independently using the
+    :class:`~sklearn.preprocessing.StandardScaler` imported at module level,
+    fit only on the books that actually reported that dimension. Dimensions
+    a book never reported are ``NaN`` in its output vector — never silently
+    zeroed — and dimensions with fewer than two observed books cannot be
+    standardized and stay ``NaN`` for every book. Alignment is by dimension
+    *name*, so books that lack a dimension entirely still get a vector of
+    the same length/order as every other book.
+    """
+    names = sorted({k for vals in per_book_values.values() for k in vals})
+    book_ids = list(per_book_values.keys())
+    mat = np.full((len(book_ids), len(names)), np.nan, dtype=np.float64)
+    for i, bid in enumerate(book_ids):
+        vals = per_book_values.get(bid) or {}
+        for j, name in enumerate(names):
+            v = vals.get(name)
+            if v is None:
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(fv):
+                mat[i, j] = fv
+
+    out = np.full_like(mat, np.nan)
+    for j in range(len(names)):
+        col = mat[:, j]
+        mask = np.isfinite(col)
+        n_valid = int(mask.sum())
+        if n_valid < 1:
+            continue
+        if n_valid == 1:
+            # A single observation has no corpus-wide spread; treat it as
+            # "at the mean" rather than fabricating a scale.
+            out[mask, j] = 0.0
+        elif _SKLEARN and StandardScaler is not None:
+            scaler = StandardScaler()
+            out[mask, j] = scaler.fit_transform(col[mask].reshape(-1, 1)).ravel()
+        else:
+            mu = float(col[mask].mean())
+            sd = float(col[mask].std())
+            out[mask, j] = (col[mask] - mu) / sd if sd > 1e-12 else 0.0
+
+    return names, {bid: out[i] for i, bid in enumerate(book_ids)}
 
 
 # ---------------------------------------------------------------- internals --
@@ -596,28 +665,40 @@ def _distinguishing_features(books: Sequence[BookFeatures]) -> pd.DataFrame:
                 )
         return pd.DataFrame(rows)
 
-    # Align fingerprint dims by padding.
+    # Align fingerprint dims by padding with NaN (not 0) so a book that
+    # never reported a trailing dimension does not masquerade as "measured
+    # zero" and pull the corpus mean toward it.
     dim = max(v.size for _, v in fps)
-    mat = np.zeros((len(fps), dim), dtype=np.float64)
+    mat = np.full((len(fps), dim), np.nan, dtype=np.float64)
     ids = []
+    names_by_book = {b.book_id: b.meta.get("fingerprint_dim_names") for b in books}
+    dim_names: list[str] | None = next(
+        (names_by_book[bid] for bid, _ in fps if names_by_book.get(bid)), None
+    )
     for i, (bid, vec) in enumerate(fps):
         ids.append(bid)
         v = np.asarray(vec, dtype=np.float64).ravel()
         mat[i, : v.size] = v
-    mu = mat.mean(axis=0)
-    sd = mat.std(axis=0)
-    sd = np.where(sd < 1e-12, 1.0, sd)
+    with np.errstate(invalid="ignore"):
+        mu = np.nanmean(mat, axis=0)
+        sd = np.nanstd(mat, axis=0)
+    sd = np.where(~np.isfinite(sd) | (sd < 1e-12), 1.0, sd)
     z = (mat - mu) / sd
     for i, bid in enumerate(ids):
-        j = int(np.argmax(np.abs(z[i])))
+        row_z = z[i]
+        valid = np.isfinite(row_z)
+        if not valid.any():
+            continue
+        j = int(np.nanargmax(np.where(valid, np.abs(row_z), -np.inf)))
+        label = dim_names[j] if dim_names and j < len(dim_names) else str(j)
         rows.append(
             {
                 "book_id": bid,
-                "feature": f"fingerprint_dim_{j}",
+                "feature": f"fingerprint_dim_{label}",
                 "value": float(mat[i, j]),
                 "z_score": float(z[i, j]),
                 "explanation": (
-                    f"Fingerprint dimension {j} is the strongest deviation "
+                    f"Fingerprint dimension '{label}' is the strongest deviation "
                     f"from the corpus mean (z={float(z[i, j]):.2f})."
                 ),
             }
@@ -626,17 +707,31 @@ def _distinguishing_features(books: Sequence[BookFeatures]) -> pd.DataFrame:
 
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
-    # Pad to common length.
+    """NaN-aware cosine similarity over the dims both vectors actually have.
+
+    Padding a shorter/partial vector with zeros (the previous behavior)
+    silently treats "unavailable" as "measured as absent", which drags
+    similarity toward whatever the padded value implies. Instead, pad with
+    ``NaN`` and compare only the dimensions where *both* vectors have a real
+    (non-NaN) value — pairwise-complete, matching how the corpus-wide
+    z-scored fingerprint vectors carry ``NaN`` for dimensions a book never
+    reported.
+    """
     n = max(a.size, b.size)
-    aa = np.zeros(n)
-    bb = np.zeros(n)
+    aa = np.full(n, np.nan, dtype=np.float64)
+    bb = np.full(n, np.nan, dtype=np.float64)
     aa[: a.size] = a
     bb[: b.size] = b
-    na = np.linalg.norm(aa)
-    nb = np.linalg.norm(bb)
+    mask = np.isfinite(aa) & np.isfinite(bb)
+    if not mask.any():
+        return float("nan")
+    av = aa[mask]
+    bv = bb[mask]
+    na = np.linalg.norm(av)
+    nb = np.linalg.norm(bv)
     if na < 1e-12 or nb < 1e-12:
         return 0.0
-    return float(np.dot(aa, bb) / (na * nb))
+    return float(np.dot(av, bv) / (na * nb))
 
 
 def _histogram_similarity(a: np.ndarray, b: np.ndarray) -> float:

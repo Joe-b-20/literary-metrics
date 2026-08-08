@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 from book_analyzer.analysis._common import (
     count_quotation_marks,
     extract_quoted_spans,
@@ -226,3 +227,61 @@ def test_change_point_single_signal_never_important() -> None:
     combined = result["combined"]
     if not combined.empty:
         assert (combined["importance"] != "important").all()
+
+
+# ---------------------------------------------------------------------------
+# spaCy dependency depth (proxy identity bug)
+# ---------------------------------------------------------------------------
+
+
+def test_dep_tree_depth_varies_across_sentences() -> None:
+    """spaCy Token proxies break ``is`` identity — depths must use ``.i``.
+
+    A prior bug compared ``token.head is token`` and used ``id(token)`` for
+    cycle detection, producing a constant depth of 3.0 for every sentence.
+    """
+    pytest.importorskip("spacy")
+    try:
+        import spacy
+
+        nlp = spacy.load("en_core_web_sm")
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"spaCy model unavailable: {exc}")
+
+    from book_analyzer.analysis.pos_syntax import analyze_pos_syntax
+
+    sentences = [
+        {
+            "sentence_id": "s1",
+            "paragraph_id": "p1",
+            "chapter_id": "c1",
+            "position": 0,
+            "text": "The cat sat.",
+        },
+        {
+            "sentence_id": "s2",
+            "paragraph_id": "p1",
+            "chapter_id": "c1",
+            "position": 1,
+            "text": (
+                "Although she knew that he had already left before the storm "
+                "arrived, she waited patiently near the door."
+            ),
+        },
+        {
+            "sentence_id": "s3",
+            "paragraph_id": "p1",
+            "chapter_id": "c1",
+            "position": 2,
+            "text": "Yes.",
+        },
+    ]
+    result = analyze_pos_syntax(sentences, nlp=nlp)
+    df = result["sentence"]
+    assert "dep_tree_depth_mean" in df.columns
+    assert float(df["dep_tree_depth_mean"].std()) > 0.0
+    shallow = float(df.loc[df["sentence_id"] == "s3", "dep_tree_depth_mean"].iloc[0])
+    deep = float(df.loc[df["sentence_id"] == "s2", "dep_tree_depth_mean"].iloc[0])
+    assert shallow < deep
+    # Must not be the historical constant-3.0 placeholder.
+    assert not (df["dep_tree_depth_mean"] == 3.0).all()

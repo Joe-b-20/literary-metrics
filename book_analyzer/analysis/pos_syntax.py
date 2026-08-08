@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from book_analyzer.analysis._common import normalize_units
+from book_analyzer.analysis._provenance import package_versions
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +119,11 @@ def analyze_pos_syntax(
             "status": status,
             "book_id": book_id,
             "parser": version_info,
+            "model_name": version_info.get("model_name", model_name),
+            "model_revision": version_info.get("model_version"),
+            "device": "cpu",
+            "package_versions": package_versions(["spacy"]),
+            "max_sentence_chars": max_sentence_chars,
             "limitation": (
                 "Parser labels are model-dependent and may be incorrect for "
                 "literary, archaic, or malformed prose."
@@ -296,11 +302,17 @@ def _analyze_sentence(
 
 
 def _token_depth(token: Any) -> int:
+    """Depth from *token* to the dependency-tree root.
+
+    spaCy ``Token`` objects are thin C-level proxies: ``token.head is token`` is
+    unreliable even for ROOT (each access returns a fresh proxy). Always compare
+    token indices (``.i``), never Python object identity / ``id()``.
+    """
     depth = 0
-    seen = set()
+    seen: set[int] = set()
     cur = token
-    while cur.head is not cur and id(cur) not in seen:
-        seen.add(id(cur))
+    while cur.head.i != cur.i and cur.i not in seen:
+        seen.add(cur.i)
         cur = cur.head
         depth += 1
         if depth > 200:

@@ -185,9 +185,29 @@ def analyze_pacing(
         "emotion_volatility": base["emotion_volatility_z"].values,
     }
 
+    # Missing auxiliaries are zero-filled above so every component column still
+    # exists for inspection, but a constant zero series should not silently
+    # dilute the composite at its full declared weight. Exclude components
+    # backed by a missing input and renormalize the remaining weights over
+    # only the components actually available (mirrors cognitive.py's
+    # available-weight renormalization).
+    component_missing_source = {
+        "dialogue_density": "dialogue",
+        "low_syntax_complexity": "syntax",
+        "sentiment_volatility": "sentiment",
+        "emotion_volatility": "emotion",
+    }
+    unavailable_components = {
+        name
+        for name, source in component_missing_source.items()
+        if source in missing or f"{source}_column" in missing
+    }
+    available_weights = {k: v for k, v in w.items() if k not in unavailable_components}
+    available_weight_sum = sum(available_weights.values()) or 1.0
+
     raw = np.zeros(len(base), dtype=float)
-    for name, weight in w.items():
-        raw += weight * np.asarray(components[name], dtype=float)
+    for name, weight in available_weights.items():
+        raw += (weight / available_weight_sum) * np.asarray(components[name], dtype=float)
 
     # Within-book min-max to [0,1]
     rmin, rmax = float(np.min(raw)), float(np.max(raw))
@@ -227,6 +247,7 @@ def analyze_pacing(
                 "kind": "measurement",
                 "formula": PACING_FORMULA,
                 "weights": w,
+                "weights_used": available_weights,
             }
         ]
     )
@@ -237,10 +258,13 @@ def analyze_pacing(
         "book": book,
         "regions": regions,
         "weights": w,
+        "weights_used": available_weights,
         "formula": PACING_FORMULA,
         "meta": {
             "kind": "measurement",
-            "status": "ok",
+            # Honest status: any zero-filled/missing auxiliary means the
+            # composite is not built from the full declared component set.
+            "status": "partial" if missing else "ok",
             "book_id": book_id,
             "missing_inputs": missing,
             "interpretation_note": (

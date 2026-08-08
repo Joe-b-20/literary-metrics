@@ -21,6 +21,10 @@ from book_analyzer.analysis._common import (
     normalize_units,
     volatility,
 )
+from book_analyzer.analysis._provenance import (
+    package_versions,
+    resolve_model_revision,
+)
 from book_analyzer.text.language import DEFAULT_MIN_CONFIDENCE, english_gate
 
 logger = logging.getLogger(__name__)
@@ -159,12 +163,16 @@ def analyze_emotion(
             "status": "ok",
             "book_id": book_id,
             "model_name": model_name,
+            "model_revision": resolve_model_revision(model_name),
             "device": resolved_device,
+            "package_versions": package_versions(["transformers", "torch"]),
             "labels": label_cols,
             "chunk_method": CHUNK_METHOD,
+            "batch_size": batch_size,
             "max_chars": max_chars,
             "chunk_size": chunk_size,
             "chunk_overlap": chunk_overlap,
+            "truncation": "transformers pipeline truncation=True (model max length)",
             "interpretation_note": (
                 "Emotion scores are model outputs, not ground-truth feelings of characters or readers."
             ),

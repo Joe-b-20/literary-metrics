@@ -21,6 +21,10 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from book_analyzer.analysis._provenance import (
+    package_versions,
+    resolve_model_revision,
+)
 from book_analyzer.persistence.io import write_npy, write_parquet
 from book_analyzer.pipeline.device import DeviceInfo, resolve_device
 
@@ -52,6 +56,8 @@ class EmbeddingResult:
     available: bool = True
     reason: str | None = None
     meta: dict[str, Any] = field(default_factory=dict)
+    model_revision: str | None = None
+    package_versions: dict[str, str | None] = field(default_factory=dict)
 
     @property
     def n(self) -> int:
@@ -78,7 +84,9 @@ class EmbeddingResult:
             "n": self.n,
             "dim": self.dim,
             "model_name": self.model_name,
+            "model_revision": self.model_revision,
             "device": self.device,
+            "package_versions": self.package_versions,
             "available": self.available,
             "reason": self.reason,
             "interpretation": (
@@ -105,6 +113,10 @@ class EmbeddingEngine:
         self._model: Any = None
         self.available = False
         self.reason: str | None = None
+        # Resolved once from the local HF cache (never the network); cheap
+        # enough to always compute so every persisted result carries it.
+        self.model_revision = resolve_model_revision(model_name)
+        self.package_versions = package_versions(["sentence-transformers", "torch"])
 
         if isinstance(device, DeviceInfo):
             self.device_info = device
@@ -114,6 +126,7 @@ class EmbeddingEngine:
             self.device_info = resolve_device(str(device))
 
         self.batch_size = batch_size or self.device_info.embedding_batch_size
+        self.max_seq_length: int | None = None
         self._init_model()
 
     def _init_model(self) -> None:
@@ -125,6 +138,7 @@ class EmbeddingEngine:
         try:
             device_str = self.device_info.sentence_transformers_device
             self._model = SentenceTransformer(self.model_name, device=device_str)
+            self.max_seq_length = getattr(self._model, "max_seq_length", None)
             self.available = True
             self.reason = None
             logger.info(
@@ -183,6 +197,8 @@ class EmbeddingEngine:
                 available=False,
                 reason=self.reason or "embedder unavailable",
                 meta={"placeholder": True},
+                model_revision=self.model_revision,
+                package_versions=self.package_versions,
             )
 
         if n == 0:
@@ -194,6 +210,8 @@ class EmbeddingEngine:
                 model_name=self.model_name,
                 device=self.device_info.device,
                 available=True,
+                model_revision=self.model_revision,
+                package_versions=self.package_versions,
             )
 
         bs = batch_size or self.batch_size
@@ -215,7 +233,17 @@ class EmbeddingEngine:
                 model_name=self.model_name,
                 device=self.device_info.device,
                 available=True,
-                meta={"batch_size": bs, "normalized": self.normalize},
+                meta={
+                    "batch_size": bs,
+                    "normalized": self.normalize,
+                    "max_seq_length": self.max_seq_length,
+                    "truncation": (
+                        "sentence-transformers truncates each input to "
+                        "max_seq_length tokens; no additional chunking is applied"
+                    ),
+                },
+                model_revision=self.model_revision,
+                package_versions=self.package_versions,
             )
         except Exception as exc:  # noqa: BLE001
             logger.error("Embedding encode failed: %s", exc)
@@ -233,6 +261,8 @@ class EmbeddingEngine:
                 available=False,
                 reason=f"encode failed: {exc}",
                 meta={"placeholder": True},
+                model_revision=self.model_revision,
+                package_versions=self.package_versions,
             )
 
     def embed_sentences(
@@ -294,6 +324,8 @@ class EmbeddingEngine:
                 device=self.device_info.device,
                 available=chunk_result.available,
                 reason=chunk_result.reason,
+                model_revision=self.model_revision,
+                package_versions=self.package_versions,
             )
         pooled = chunk_result.embeddings.mean(axis=0, keepdims=True)
         if self.normalize:
@@ -306,7 +338,9 @@ class EmbeddingEngine:
             device=self.device_info.device,
             available=chunk_result.available,
             reason=chunk_result.reason,
-            meta={"n_chunks": len(chunks), "pooled": "mean"},
+            meta={"n_chunks": len(chunks), "pooled": "mean", "chunk_max_chars": max_chars},
+            model_revision=self.model_revision,
+            package_versions=self.package_versions,
         )
 
     # ---------------------------------------------------------------- persist --

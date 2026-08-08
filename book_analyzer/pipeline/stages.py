@@ -199,9 +199,10 @@ BOOK_STAGES: tuple[StageSpec, ...] = (
         "Structural rhythm measurements",
         analysis_flag="structural_rhythm",
         depends_on=(StageName.MECHANICAL,),
-        # Rhythm persists trajectory/profile under stem_key names, not a bare primary.
+        # Rhythm persists the trajectory DataFrame as structural_rhythm.parquet
+        # (primary_key="trajectory" → ``{stem}.parquet``, not ``{stem}_trajectory``).
         artifact_globs=(
-            "analysis/structural_rhythm_trajectory.parquet",
+            "analysis/structural_rhythm.parquet",
             "analysis/structural_rhythm_profile.parquet",
         ),
         config_sections=("smoothing",),
@@ -263,11 +264,22 @@ CORPUS_STAGES: tuple[StageSpec, ...] = (
     StageSpec(
         StageName.CORPUS_TOPICS,
         "corpus",
-        "Corpus-level topic model",
+        (
+            "Shared corpus-level topic model: fits one TopicModeler over "
+            "chapter (or stratified sentence) samples pooled from every book "
+            "under an equal per-book cap, then aggregates assignments into "
+            "per-book topic-share histograms in that shared topic space"
+        ),
         analysis_flag="topics",
         model_keys=("embedding", "topic_backend"),
-        artifact_globs=("corpus/topic_comparisons.parquet",),
+        artifact_globs=(
+            "corpus/corpus_topics.json",
+            "corpus/topic_histograms.parquet",
+            "corpus/topic_comparisons.parquet",
+        ),
         config_sections=("topics", "models"),
+        # Optional: too few books/docs, or no topic backend, degrades to
+        # "unavailable"/"partial" rather than blocking the corpus run.
         optional=True,
     ),
     StageSpec(
@@ -275,8 +287,12 @@ CORPUS_STAGES: tuple[StageSpec, ...] = (
         "corpus",
         "Cross-book similarity, clustering, outliers",
         analysis_flag="corpus_compare",
-        # Ordered after corpus_topics in this tuple; no hard dep — compare
-        # does not require topic aggregates.
+        # corpus_topics is optional (see above), so this dependency folds its
+        # cache marker into corpus_compare's key (re-fitting topics
+        # invalidates compare) without ever hard-blocking compare: an
+        # unavailable/partial topic stage still lets the topic axis fall
+        # back to NaN rather than skipping the whole comparison.
+        depends_on=(StageName.CORPUS_TOPICS,),
         artifact_globs=(
             "corpus/book_comparisons.parquet",
             "corpus/book_fingerprints.parquet",
@@ -346,7 +362,7 @@ class StageResult:
 
     stage: str
     book_id: str | None
-    status: Literal["success", "skipped", "cached", "failed", "disabled"]
+    status: Literal["success", "partial", "unavailable", "skipped", "cached", "failed", "disabled"]
     message: str = ""
     duration_sec: float = 0.0
     artifacts: dict[str, str] = field(default_factory=dict)

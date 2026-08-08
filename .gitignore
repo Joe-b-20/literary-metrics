@@ -74,3 +74,9 @@ Thumbs.db
 
 # Conda
 .conda/
+
+epub_books_validate/
+outputs_validate/
+
+outputs_validate_run.log
+outputs_qualification/

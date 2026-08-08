@@ -12,7 +12,7 @@ license = { text = "MIT" }
 authors = [{ name = "Book Analyzer Contributors" }]
 keywords = ["epub", "nlp", "literary-analysis", "local-first"]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 4 - Beta",
   "Environment :: Console",
   "Intended Audience :: Science/Research",
   "License :: OSI Approved :: MIT License",
@@ -72,9 +72,9 @@ all = [
 book-analyzer = "book_analyzer.cli:app"
 
 [project.urls]
-Homepage = "https://github.com/Joe-b-20/BAB"
-Documentation = "https://github.com/Joe-b-20/BAB#readme"
-Repository = "https://github.com/Joe-b-20/BAB"
+Homepage = "https://github.com/Joe-b-20/literary-metrics"
+Documentation = "https://github.com/Joe-b-20/literary-metrics#readme"
+Repository = "https://github.com/Joe-b-20/literary-metrics"
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -92,6 +92,9 @@ testpaths = ["tests"]
 pythonpath = ["."]
 filterwarnings = [
   "ignore::DeprecationWarning",
+]
+markers = [
+  "slow: exercises the full default (all-analyses-enabled) pipeline; deselect with -m \"not slow\"",
 ]
 
 [tool.ruff]

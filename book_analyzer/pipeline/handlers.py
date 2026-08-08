@@ -8,9 +8,11 @@ output layout and return :class:`StageResult`.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from book_analyzer.logging_utils import get_logger
@@ -296,6 +298,8 @@ def _unit_dicts_from_book(book: Any) -> tuple[list[dict], list[dict], list[dict]
                     "text": para.text_normalized or para.text_preserved,
                     "text_preserved": para.text_preserved,
                     "text_normalized": para.text_normalized,
+                    "char_start": para.char_start,
+                    "char_end": para.char_end,
                     "content_hash": para.content_hash,
                     "included_in_analysis": bool(para.included_in_analysis),
                     "boilerplate_label": getattr(
@@ -321,6 +325,8 @@ def _unit_dicts_from_book(book: Any) -> tuple[list[dict], list[dict], list[dict]
                         "text_normalized": sent.text_normalized,
                         "position": pos,
                         "char_offset": sent.char_start,
+                        "char_start": sent.char_start,
+                        "char_end": sent.char_end,
                         "content_hash": sent.content_hash,
                         "included_in_analysis": bool(sent.included_in_analysis),
                         "boilerplate_label": getattr(
@@ -380,7 +386,84 @@ def _embed_model_key(config: Any, device: DeviceInfo) -> str:
     return f"embed:{config.models.embedding}:{device.sentence_transformers_device}"
 
 
+def _stage_status_from_result(result: dict[str, Any] | None) -> tuple[str, str]:
+    """Map analysis-module meta.status to StageResult.status + message."""
+    meta = (result or {}).get("meta") if isinstance(result, dict) else None
+    if not isinstance(meta, dict):
+        return "success", "complete"
+    st = meta.get("status")
+    reason = meta.get("reason") or meta.get("message") or meta.get("limitation")
+    if st in ("unavailable", "empty"):
+        return "unavailable", str(reason or st)
+    if st in ("partial", "ok_with_failures", "ok_with_limitations", "truncated"):
+        return "partial", str(reason or st)
+    if st == "failed":
+        return "failed", str(reason or "failed")
+    # topics uses available=False without status
+    if meta.get("available") is False and st is None:
+        return "unavailable", str(reason or "unavailable")
+    return "success", str(reason or "complete")
+
+
 # --------------------------------------------------------------------------- extract / segment
+
+
+def _build_model_manifest(config: Any, device: DeviceInfo) -> dict[str, Any]:
+    """Rich, network-free provenance snapshot of every model-backed analysis.
+
+    Resolves revisions from the local Hugging Face cache (never the network)
+    and records installed package versions, device, and the batch-size /
+    truncation parameters each stage will actually use, so a run's outputs
+    can be traced back to exactly what produced them.
+    """
+    from book_analyzer.analysis._provenance import (
+        package_versions,
+        resolve_model_revision,
+    )
+
+    return {
+        "models": config.model_names(),
+        "device": device.device,
+        "schema_version": getattr(config, "schema_version", "1.0.0"),
+        "package_versions": package_versions(
+            [
+                "transformers",
+                "torch",
+                "sentence-transformers",
+                "spacy",
+                "bertopic",
+                "scikit-learn",
+            ]
+        ),
+        "provenance": {
+            "embeddings": {
+                "model_name": config.models.embedding,
+                "model_revision": resolve_model_revision(config.models.embedding),
+                "device": device.sentence_transformers_device,
+                "batch_size": device.embedding_batch_size,
+            },
+            "emotions": {
+                "model_name": config.models.emotion,
+                "model_revision": resolve_model_revision(config.models.emotion),
+                "device": device.device,
+                "batch_size": device.emotion_batch_size,
+                "truncation": True,
+            },
+            "pos_syntax": {
+                "model_name": config.models.spacy_model,
+                "device": "cpu",
+            },
+            "entities": {
+                "model_name": config.models.spacy_model,
+                "device": "cpu",
+            },
+            "topics": {
+                "backend": config.models.topic_backend,
+                "embedding_model_name": config.models.embedding,
+                "embedding_model_revision": resolve_model_revision(config.models.embedding),
+            },
+        },
+    }
 
 
 def handle_extract(*, job, config, layout, device, ctx, **_kwargs) -> StageResult:
@@ -396,9 +479,12 @@ def handle_extract(*, job, config, layout, device, ctx, **_kwargs) -> StageResul
         keep_front_matter=config.segmentation.keep_front_matter,
         keep_back_matter=config.segmentation.keep_back_matter,
     )
-    result = extract_book(job.source_path, run_id=ctx.run_id, config=ext_cfg)
+    result = extract_book(
+        job.source_path, run_id=ctx.run_id, config=ext_cfg, book_id=job.book_id
+    )
     book = result.book
-    # Align book_id with job (stable id from path+hash)
+    # book_id was passed into extract_book so unit IDs share the job prefix;
+    # keep a defensive reassignment for any residual mismatch.
     if book.book_id != job.book_id:
         book.book_id = job.book_id
         book.metadata.book_id = job.book_id
@@ -420,11 +506,7 @@ def handle_extract(*, job, config, layout, device, ctx, **_kwargs) -> StageResul
     )
     write_json(
         paths["meta"] / "model_manifest.json",
-        {
-            "models": config.model_names(),
-            "device": device.device,
-            "schema_version": getattr(config, "schema_version", "1.0.0"),
-        },
+        _build_model_manifest(config, device),
     )
 
     # Source layer
@@ -589,7 +671,6 @@ def handle_extract(*, job, config, layout, device, ctx, **_kwargs) -> StageResul
                 "content_hash": content_hash,
             }
             ctx.duplicate_records.append(rec)
-            artifacts["duplicate_of"] = primary
             logger.warning(
                 "Likely duplicate content: %s matches body hash of %s "
                 "(flagged; analysis skip controlled by discovery.skip_duplicate_content)",
@@ -652,11 +733,12 @@ def handle_mechanical(*, job, config, layout, device, ctx, **_kwargs) -> StageRe
         book_id=job.book_id,
     )
     written = _persist_analysis_result(paths["analysis"], "mechanical", result)
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.MECHANICAL.value,
         book_id=job.book_id,
-        status="success",
-        message="mechanical complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"mechanical {detail}" if detail else "mechanical complete",
         artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
     )
 
@@ -667,19 +749,47 @@ def handle_lexical(*, job, config, layout, device, ctx, **_kwargs) -> StageResul
     paths = _book_paths(layout, job.book_id)
     result = analyze_lexical(_sentences_from_parquet(paths["text"]), book_id=job.book_id)
     written = _persist_analysis_result(paths["analysis"], "lexical", result)
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.LEXICAL.value,
         book_id=job.book_id,
-        status="success",
-        message="lexical complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"lexical {detail}" if detail else "lexical complete",
         artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
     )
 
 
 def handle_pos_syntax(*, job, config, layout, device, ctx, **_kwargs) -> StageResult:
     from book_analyzer.analysis.pos_syntax import analyze_pos_syntax
+    from book_analyzer.text.language import english_gate
 
     paths = _book_paths(layout, job.book_id)
+    lang_info = _language_info(_load_book_metadata(paths))
+    allowed, reason = english_gate(
+        lang_info["language"],
+        lang_info["language_confidence"],
+        status=lang_info["language_status"],
+    )
+    if not allowed:
+        # The spaCy model configured here is English-only; never run it on
+        # non-English text and report it as an "ok" measurement.
+        result: dict[str, Any] = {
+            "meta": {
+                "kind": "measurement",
+                "status": "unavailable",
+                "book_id": job.book_id,
+                "reason": reason,
+            }
+        }
+        written = _persist_analysis_result(paths["analysis"], "pos", result)
+        status, detail = _stage_status_from_result(result)
+        return StageResult(
+            stage=StageName.POS_SYNTAX.value,
+            book_id=job.book_id,
+            status=status,  # type: ignore[arg-type]
+            message=f"pos_syntax {detail}" if detail else "pos_syntax complete",
+            artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
+        )
 
     def _load_nlp():
         import spacy
@@ -715,11 +825,12 @@ def handle_pos_syntax(*, job, config, layout, device, ctx, **_kwargs) -> StageRe
             cols = [c for c in cols if c in result["sentence"].columns]
             write_parquet(paths["analysis"] / "syntax.parquet", result["sentence"][cols])
             written.append(paths["analysis"] / "syntax.parquet")
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.POS_SYNTAX.value,
         book_id=job.book_id,
-        status="success",
-        message="pos_syntax complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"pos_syntax {detail}" if detail else "pos_syntax complete",
         artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
     )
 
@@ -739,11 +850,12 @@ def handle_readability(*, job, config, layout, device, ctx, **_kwargs) -> StageR
     written = _persist_analysis_result(paths["analysis"], "readability", result, primary_key="book")
     if "book" not in result and isinstance(result.get("sentence"), pd.DataFrame):
         written = _persist_analysis_result(paths["analysis"], "readability", result)
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.READABILITY.value,
         book_id=job.book_id,
-        status="success",
-        message="readability complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"readability {detail}" if detail else "readability complete",
         artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
     )
 
@@ -762,11 +874,12 @@ def handle_sentiment(*, job, config, layout, device, ctx, **_kwargs) -> StageRes
         language_status=lang_info["language_status"],
     )
     written = _persist_analysis_result(paths["analysis"], "sentiment", result)
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.SENTIMENT.value,
         book_id=job.book_id,
-        status="success",
-        message="sentiment complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"sentiment {detail}" if detail else "sentiment complete",
         artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
     )
 
@@ -816,13 +929,12 @@ def handle_emotions(*, job, config, layout, device, ctx, **_kwargs) -> StageResu
         language_status=lang_info["language_status"],
     )
     written = _persist_analysis_result(paths["analysis"], "emotions", result)
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.EMOTIONS.value,
         book_id=job.book_id,
-        status="success",
-        message=result.get("meta", {}).get("status", "emotions complete")
-        if isinstance(result.get("meta"), dict)
-        else "emotions complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"emotions {detail}" if detail else "emotions complete",
         artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
     )
 
@@ -854,7 +966,7 @@ def handle_embeddings(*, job, config, layout, device, ctx, **_kwargs) -> StageRe
         return StageResult(
             stage=StageName.EMBEDDINGS.value,
             book_id=job.book_id,
-            status="skipped",
+            status="unavailable",  # type: ignore[arg-type]
             message=engine.reason or "embeddings unavailable",
             artifacts={"status": str(paths["embeddings"] / "embeddings_status.json")},
         )
@@ -919,6 +1031,7 @@ def handle_topics(*, job, config, layout, device, ctx, **_kwargs) -> StageResult
     modeler = TopicModeler(
         backend=config.models.topic_backend,
         config=config.topics,
+        embedding_model_name=config.models.embedding if embeddings is not None else None,
     )
     topic_result = modeler.fit_book(sentences, embeddings=embeddings)
     result = {
@@ -929,11 +1042,12 @@ def handle_topics(*, job, config, layout, device, ctx, **_kwargs) -> StageResult
         "meta": topic_result.to_meta(),
     }
     written = _persist_analysis_result(paths["analysis"], "topics", result)
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.TOPICS.value,
         book_id=job.book_id,
-        status="success",
-        message=topic_result.reason or "topics complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"topics {detail}" if detail else "topics complete",
         artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
     )
 
@@ -948,7 +1062,36 @@ def handle_entities(*, job, config, layout, device, ctx, **_kwargs) -> StageResu
             status="skipped",
             message=f"entities module unavailable: {exc}",
         )
+    from book_analyzer.text.language import english_gate
+
     paths = _book_paths(layout, job.book_id)
+    lang_info = _language_info(_load_book_metadata(paths))
+    allowed, reason = english_gate(
+        lang_info["language"],
+        lang_info["language_confidence"],
+        status=lang_info["language_status"],
+    )
+    if not allowed:
+        # The configured spaCy model is English-only; never run English NER
+        # on non-English text and report it as a confident measurement.
+        result: dict[str, Any] = {
+            "meta": {
+                "kind": "measurement",
+                "status": "unavailable",
+                "book_id": job.book_id,
+                "reason": reason,
+            }
+        }
+        written = _persist_analysis_result(paths["analysis"], "entities", result, primary_key="entities")
+        status, detail = _stage_status_from_result(result)
+        return StageResult(
+            stage=StageName.ENTITIES.value,
+            book_id=job.book_id,
+            status=status,  # type: ignore[arg-type]
+            message=f"entities {detail}" if detail else "entities complete",
+            artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
+        )
+
     sentiment = _load_analysis_frame(paths["analysis"], "sentiment")
     result = analyze_entities(
         _sentences_from_parquet(paths["text"]),
@@ -959,11 +1102,12 @@ def handle_entities(*, job, config, layout, device, ctx, **_kwargs) -> StageResu
     written = _persist_analysis_result(paths["analysis"], "entities", result, primary_key="entities")
     if isinstance(result.get("sentence"), pd.DataFrame):
         write_parquet(paths["analysis"] / "entities_sentence.parquet", result["sentence"])
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.ENTITIES.value,
         book_id=job.book_id,
-        status="success",
-        message="entities complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"entities {detail}" if detail else "entities complete",
         artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
     )
 
@@ -974,11 +1118,12 @@ def handle_dialogue(*, job, config, layout, device, ctx, **_kwargs) -> StageResu
     paths = _book_paths(layout, job.book_id)
     result = analyze_dialogue(_sentences_from_parquet(paths["text"]), book_id=job.book_id)
     written = _persist_analysis_result(paths["analysis"], "dialogue", result)
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.DIALOGUE.value,
         book_id=job.book_id,
-        status="success",
-        message="dialogue complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"dialogue {detail}" if detail else "dialogue complete",
         artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
     )
 
@@ -1001,11 +1146,12 @@ def handle_pacing(*, job, config, layout, device, ctx, **_kwargs) -> StageResult
         smooth_window=config.smoothing.pacing_window,
     )
     written = _persist_analysis_result(paths["analysis"], "pacing", result)
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.PACING.value,
         book_id=job.book_id,
-        status="success",
-        message="pacing complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"pacing {detail}" if detail else "pacing complete",
         artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
     )
 
@@ -1029,11 +1175,12 @@ def handle_structural_rhythm(*, job, config, layout, device, ctx, **_kwargs) -> 
     written = _persist_analysis_result(
         paths["analysis"], "structural_rhythm", result, primary_key="trajectory"
     )
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.STRUCTURAL_RHYTHM.value,
         book_id=job.book_id,
-        status="success",
-        message="structural_rhythm complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"structural_rhythm {detail}" if detail else "structural_rhythm complete",
         artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
     )
 
@@ -1042,21 +1189,38 @@ def handle_change_points(*, job, config, layout, device, ctx, **_kwargs) -> Stag
     from book_analyzer.analysis.change_points import analyze_change_points
 
     paths = _book_paths(layout, job.book_id)
+    signal_frames = {
+        "sentiment": _load_analysis_frame(paths["analysis"], "sentiment"),
+        "emotion": _load_analysis_frame(paths["analysis"], "emotions"),
+        "syntax": _prefer_frame(
+            _load_analysis_frame(paths["analysis"], "syntax"),
+            _load_analysis_frame(paths["analysis"], "pos"),
+        ),
+        "dialogue": _load_analysis_frame(paths["analysis"], "dialogue"),
+        "pacing": _load_analysis_frame(paths["analysis"], "pacing"),
+        "sentence_length": _load_analysis_frame(paths["analysis"], "mechanical"),
+    }
+    signals_missing = [
+        name
+        for name, frame in signal_frames.items()
+        if frame is None or getattr(frame, "empty", False)
+    ]
     result = analyze_change_points(
         _sentences_from_parquet(paths["text"]),
         book_id=job.book_id,
-        signal_frames={
-            "sentiment": _load_analysis_frame(paths["analysis"], "sentiment"),
-            "emotion": _load_analysis_frame(paths["analysis"], "emotions"),
-            "syntax": _prefer_frame(
-                _load_analysis_frame(paths["analysis"], "syntax"),
-                _load_analysis_frame(paths["analysis"], "pos"),
-            ),
-            "dialogue": _load_analysis_frame(paths["analysis"], "dialogue"),
-            "pacing": _load_analysis_frame(paths["analysis"], "pacing"),
-            "sentence_length": _load_analysis_frame(paths["analysis"], "mechanical"),
-        },
+        signal_frames=signal_frames,
     )
+    meta = result.get("meta")
+    if signals_missing and isinstance(meta, dict):
+        # Some upstream signal (e.g. an English-gated analysis on a
+        # non-English book) never produced a frame; the change-point result
+        # is real but based on fewer signals than a full run would use.
+        meta["signals_missing"] = signals_missing
+        if meta.get("status") == "ok":
+            meta["status"] = "partial"
+            meta.setdefault(
+                "reason", f"missing signal frame(s): {', '.join(signals_missing)}"
+            )
     written = _persist_analysis_result(
         paths["analysis"], "change_points", result, primary_key="combined"
     )
@@ -1064,11 +1228,12 @@ def handle_change_points(*, job, config, layout, device, ctx, **_kwargs) -> Stag
         pass
     elif isinstance(result.get("sentence"), pd.DataFrame):
         written = _persist_analysis_result(paths["analysis"], "change_points", result)
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.CHANGE_POINTS.value,
         book_id=job.book_id,
-        status="success",
-        message="change_points complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"change_points {detail}" if detail else "change_points complete",
         artifacts={f"a{i}": str(p) for i, p in enumerate(written)},
     )
 
@@ -1105,11 +1270,12 @@ def handle_motifs(*, job, config, layout, device, ctx, **_kwargs) -> StageResult
         emotion_sequence=_emotion_sequence(_load_analysis_frame(paths["analysis"], "emotions")),
     )
     write_json(paths["analysis"] / "motifs.json", _jsonable(result))
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.MOTIFS.value,
         book_id=job.book_id,
-        status="success",
-        message="motifs complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"motifs {detail}" if detail else "motifs complete",
         artifacts={"motifs": str(paths["analysis"] / "motifs.json")},
     )
 
@@ -1150,11 +1316,12 @@ def handle_fingerprint(*, job, config, layout, device, ctx, **_kwargs) -> StageR
         pacing=_meta_or_frame("pacing"),
     )
     write_json(paths["analysis"] / "fingerprint.json", _jsonable(result))
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.FINGERPRINT.value,
         book_id=job.book_id,
-        status="success",
-        message="fingerprint complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"fingerprint {detail}" if detail else "fingerprint complete",
         artifacts={"fingerprint": str(paths["analysis"] / "fingerprint.json")},
     )
 
@@ -1163,41 +1330,318 @@ def handle_cognitive_texture(*, job, config, layout, device, ctx, **_kwargs) -> 
     from book_analyzer.analysis.cognitive import compute_cognitive_texture
 
     paths = _book_paths(layout, job.book_id)
+    analysis_dir = paths["analysis"]
     # Prefer meta JSON blobs over raw DataFrames to avoid DataFrame truthiness issues.
     analyses: dict[str, Any] = {}
-    for path in paths["analysis"].glob("*_meta.json"):
+    for path in analysis_dir.glob("*_meta.json"):
         stem = path.name.replace("_meta.json", "")
         try:
             analyses[stem] = json.loads(path.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
             continue
     for name in ("fingerprint.json", "motifs.json", "arcs.json"):
-        path = paths["analysis"] / name
+        path = analysis_dir / name
         if path.exists():
             try:
                 analyses[name.replace(".json", "")] = json.loads(path.read_text(encoding="utf-8"))
             except Exception:  # noqa: BLE001
                 continue
-    # Attach lightweight book-level frames as dict records when useful
-    for stem in ("pos", "lexical", "emotions", "entities"):
-        frame = _load_analysis_frame(paths["analysis"], stem)
-        book_frame_path = paths["analysis"] / f"{stem}_book.parquet"
+
+    # Attach lightweight book-level frames as dict records when useful. "pos" and
+    # "entities" have real ``_book.parquet`` sidecars (their analyzers return a
+    # "book" key); fall back to the sentence frame otherwise.
+    for stem in ("pos", "entities"):
+        book_frame_path = analysis_dir / f"{stem}_book.parquet"
         if book_frame_path.exists():
             try:
                 analyses[stem] = {"book": read_parquet(book_frame_path)}
+                continue
             except Exception:  # noqa: BLE001
                 pass
-        elif frame is not None:
+        frame = _load_analysis_frame(analysis_dir, stem)
+        if frame is not None:
             analyses[stem] = {"sentence": frame}
+
+    # Lexical diversity (mattr/mtld/ttr/hapax_ratio) never lands in a bare
+    # "lexical.parquet" — analyze_lexical has no top-level "sentence" frame, only
+    # the "diversity" sidecar — so cognitive._nested(analyses["lexical"], "diversity")
+    # always saw nothing without this.
+    lex_div_path = analysis_dir / "lexical_diversity.parquet"
+    if lex_div_path.exists():
+        try:
+            analyses["lexical"] = {"diversity": read_parquet(lex_div_path)}
+        except Exception:  # noqa: BLE001
+            pass
+
+    # emotion.py's book-level summary is persisted under the "book_summary" key
+    # (emotions_book_summary.parquet), not "emotions_book.parquet".
+    emo_summary_path = analysis_dir / "emotions_book_summary.parquet"
+    if emo_summary_path.exists():
+        try:
+            analyses["emotions"] = {"book_summary": read_parquet(emo_summary_path)}
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        emo_frame = _load_analysis_frame(analysis_dir, "emotions")
+        if emo_frame is not None:
+            analyses["emotions"] = {"sentence": emo_frame}
+
+    # Bare mechanical sentence frame (n_words) drives the sentence_variability
+    # component; the previous handler never attached "mechanical" at all.
+    mech_frame = _load_analysis_frame(analysis_dir, "mechanical")
+    if mech_frame is not None:
+        analyses["mechanical"] = mech_frame
+
+    # Topics: topics.parquet holds the per-sentence assignments (the "sentence"
+    # primary key of the topics analyzer's result is the assignments frame);
+    # the chapter-level shares live in the prevalence sidecar. _topic_mixture
+    # looks for either.
+    topics_payload: dict[str, Any] = {}
+    topics_frame = _load_analysis_frame(analysis_dir, "topics")
+    if topics_frame is not None:
+        topics_payload["assignments"] = topics_frame
+    topics_prevalence_path = analysis_dir / "topics_prevalence_by_chapter.parquet"
+    if topics_prevalence_path.exists():
+        try:
+            topics_payload["prevalence_by_chapter"] = read_parquet(topics_prevalence_path)
+        except Exception:  # noqa: BLE001
+            pass
+    if topics_payload:
+        analyses["topics"] = topics_payload
+
+    # Semantic drift over sentence embeddings feeds semantic_change_rate.
+    emb_path = paths["embeddings"] / "sentence_embeddings.npy"
+    if emb_path.exists():
+        try:
+            import numpy as np
+
+            from book_analyzer.analysis.embeddings import semantic_drift
+
+            embeddings = np.load(emb_path)
+            if embeddings.size and embeddings.shape[0] >= 2:
+                drift = semantic_drift(embeddings)
+                analyses["semantic_drift"] = drift
+                write_json(analysis_dir / "semantic_drift.json", _jsonable(drift))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Semantic drift computation skipped: %s", exc)
+
     result = compute_cognitive_texture(analyses, book_id=job.book_id)
     write_json(paths["analysis"] / "cognitive_texture.json", _jsonable(result))
+    status, detail = _stage_status_from_result(result)
     return StageResult(
         stage=StageName.COGNITIVE_TEXTURE.value,
         book_id=job.book_id,
-        status="success",
-        message="cognitive_texture complete",
+        status=status,  # type: ignore[arg-type]
+        message=f"cognitive_texture {detail}" if detail else "cognitive_texture complete",
         artifacts={"cognitive": str(paths["analysis"] / "cognitive_texture.json")},
     )
+
+
+def _structural_rhythm_findings(analysis_dir: Path) -> dict[str, Any]:
+    """Assemble a compact ``structural_rhythm`` findings blob for written.py.
+
+    ``analyze_rhythm``'s DataFrame-valued keys are persisted as
+    ``structural_rhythm_{key}.parquet`` sidecars (see ``_persist_analysis_result``),
+    not inlined into ``structural_rhythm_meta.json``. written.py's pacing
+    section looks for ``cycles`` / ``buildup_release`` / ``dense_sparse`` /
+    ``irregular_sections`` keys directly on ``findings["structural_rhythm"]``.
+    """
+    out: dict[str, Any] = {}
+    meta_path = analysis_dir / "structural_rhythm_meta.json"
+    if meta_path.exists():
+        try:
+            blob = json.loads(meta_path.read_text(encoding="utf-8"))
+            inner = blob.get("meta") if isinstance(blob.get("meta"), dict) else blob
+            if isinstance(inner, dict):
+                out.update(inner)
+        except Exception:  # noqa: BLE001
+            pass
+    for sidecar_key, findings_key in (
+        ("cycles", "cycles"),
+        ("buildup_release", "buildup_release"),
+        ("dense_sparse_alternation", "dense_sparse"),
+        ("irregular_sections", "irregular_sections"),
+        ("chapter_shapes", "chapter_shapes"),
+        ("symmetry", "symmetry"),
+        ("profile", "profile"),
+    ):
+        path = analysis_dir / f"structural_rhythm_{sidecar_key}.parquet"
+        if not path.exists():
+            continue
+        try:
+            frame = read_parquet(path)
+        except Exception:  # noqa: BLE001
+            continue
+        if frame is not None and not frame.empty:
+            out[findings_key] = frame.to_dict(orient="records")
+    return out
+
+
+def _safe_float(value: Any) -> float | None:
+    try:
+        if value is None or (isinstance(value, float) and pd.isna(value)):
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _maybe_json(value: Any) -> Any:
+    """Undo the JSON-stringification ``sanitize_frame_for_parquet`` applies to
+    dict cells (e.g. change_points' ``signal_indices`` / ``component_deltas``).
+
+    Plain string-list columns (e.g. ``signals``) are NOT stringified by
+    ``sanitize_frame_for_parquet`` and can round-trip through parquet as a
+    NumPy array rather than a Python list — never treat the result with
+    truthiness (``value or default``); always check ``is None`` explicitly.
+    """
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return value
+    if hasattr(value, "tolist") and not isinstance(value, (dict, list)):
+        try:
+            return value.tolist()
+        except Exception:  # noqa: BLE001
+            return value
+    return value
+
+
+def _cross_signal_findings(analysis_dir: Path, *, max_items: int = 10) -> list[dict[str, Any]]:
+    """Synthesize ``cross_signal_findings`` from detected multi-signal change points.
+
+    written.py's cross-signal section has a primary path that reads
+    ``findings["cross_signal_findings"]`` directly (richer than its raw-table
+    fallback): each item should carry contributing signals, effect sizes, and
+    sentence IDs so the written report can cite a source interval rather than
+    only a single change-point index.
+    """
+    combined = _load_analysis_frame(analysis_dir, "change_points")
+    if combined is None or combined.empty or "importance" not in combined.columns:
+        return []
+
+    individual_path = analysis_dir / "change_points_individual.parquet"
+    idx_lookup: dict[int, dict[str, Any]] = {}
+    if individual_path.exists():
+        try:
+            individual = read_parquet(individual_path)
+        except Exception:  # noqa: BLE001
+            individual = None
+        if individual is not None and not individual.empty and "index" in individual.columns:
+            for _, row in individual.drop_duplicates("index").iterrows():
+                try:
+                    idx_lookup[int(row["index"])] = {
+                        "sentence_id": row.get("sentence_id"),
+                        "position": row.get("position"),
+                    }
+                except (TypeError, ValueError):
+                    continue
+
+    important = combined[combined["importance"] == "important"]
+    if important.empty:
+        # No point cleared the density-capped "important" bar; still surface the
+        # strongest multi-signal agreements so the section is not empty.
+        fallback = combined[combined["importance"] == "combined"]
+        if "strength" in fallback.columns:
+            fallback = fallback.sort_values("strength", ascending=False)
+        important = fallback.head(max_items)
+    else:
+        important = important.head(max_items)
+
+    out: list[dict[str, Any]] = []
+    for _, row in important.iterrows():
+        signals = _maybe_json(row.get("signals"))
+        if signals is None:
+            signals = []
+        elif not isinstance(signals, list):
+            signals = [signals]
+        signal_indices = _maybe_json(row.get("signal_indices"))
+        if not isinstance(signal_indices, dict):
+            signal_indices = {}
+        component_deltas = _maybe_json(row.get("component_deltas"))
+        if not isinstance(component_deltas, dict):
+            component_deltas = {}
+        flat_idxs = sorted(
+            {
+                int(i)
+                for idxs in (signal_indices.values() if isinstance(signal_indices, dict) else [])
+                for i in (idxs if isinstance(idxs, list) else [])
+            }
+        )
+        interval = None
+        if flat_idxs:
+            lo = idx_lookup.get(flat_idxs[0])
+            hi = idx_lookup.get(flat_idxs[-1])
+            if lo or hi:
+                interval = {
+                    "start_sentence_id": (lo or {}).get("sentence_id"),
+                    "end_sentence_id": (hi or {}).get("sentence_id"),
+                    "start_position": (lo or {}).get("position"),
+                    "end_position": (hi or {}).get("position"),
+                }
+        chapter_id = row.get("chapter_id")
+        sentence_id = row.get("sentence_id")
+        out.append(
+            {
+                "kind": "cross_signal_finding",
+                "sentence_id": sentence_id,
+                "passage_id": sentence_id,
+                "chapter_id": chapter_id if pd.notna(chapter_id) else None,
+                "position": _safe_float(row.get("position")),
+                "signals": signals,
+                "n_signals": row.get("n_signals"),
+                "effect_sizes": component_deltas,
+                "strength": _safe_float(row.get("strength")),
+                "importance": row.get("importance"),
+                "source_interval": interval,
+                "description": row.get("explanation"),
+            }
+        )
+    return out
+
+
+def _disabled_analyses_and_limitations(
+    analysis_dir: Path,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Collect language-gated/unavailable analyses and their stated limitations.
+
+    Stages gated off by ``english_gate`` (or otherwise empty) write a
+    ``{stem}_meta.json`` whose status is ``"unavailable"``/``"empty"``/``"skipped"``
+    (either at top level for hand-written gate meta, or nested under a
+    ``"meta"`` key for analyzer results persisted via
+    ``_persist_analysis_result``).
+    """
+    disabled: list[dict[str, Any]] = []
+    limitations: list[str] = []
+    for meta_path in sorted(analysis_dir.glob("*_meta.json")):
+        stem = meta_path.name.replace("_meta.json", "")
+        try:
+            blob = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(blob, dict):
+            continue
+        inner = blob.get("meta") if isinstance(blob.get("meta"), dict) else blob
+        if not isinstance(inner, dict):
+            continue
+        status = inner.get("status")
+        if status in ("unavailable", "empty", "skipped"):
+            disabled.append(
+                {
+                    "analysis": stem,
+                    "status": status,
+                    "reason": inner.get("reason") or inner.get("message"),
+                }
+            )
+        lim = inner.get("limitations") or blob.get("limitations")
+        if isinstance(lim, str) and lim not in limitations:
+            limitations.append(lim)
+        elif isinstance(lim, list):
+            for item in lim:
+                if isinstance(item, str) and item not in limitations:
+                    limitations.append(item)
+    return disabled, limitations
 
 
 def handle_book_profile(*, job, config, layout, device, ctx, **_kwargs) -> StageResult:
@@ -1227,25 +1671,37 @@ def handle_book_profile(*, job, config, layout, device, ctx, **_kwargs) -> Stage
         meta = {**meta, **book_counts, "word_count": book_counts.get("n_words", meta.get("word_count"))}
         write_json(paths["meta"] / "book_metadata.json", meta)
 
-    # Arcs
+    # Arcs. Pass sentence-level DataFrames (with sentence_id) plus the raw
+    # sentence records rather than bare `.tolist()` trajectories, so
+    # analyze_arcs's ``_trajectories_from_frames`` can ID-join each signal onto
+    # the sentence sequence (arcs.py) instead of truncating/padding by
+    # position whenever a signal's frame is a different length than another.
     arcs = {}
     try:
         from book_analyzer.analysis.arcs import analyze_arcs
 
-        trajectories: dict[str, list[float]] = {}
-        sent = _load_analysis_frame(paths["analysis"], "sentiment")
-        if sent is not None and "compound" in sent.columns:
-            trajectories["sentiment"] = sent["compound"].astype(float).tolist()
-        emo = _load_analysis_frame(paths["analysis"], "emotions")
-        if emo is not None:
-            col = "intensity" if "intensity" in emo.columns else None
-            if col:
-                trajectories["emotion_intensity"] = emo[col].astype(float).tolist()
-        pac = _load_analysis_frame(paths["analysis"], "pacing")
-        if pac is not None and "pacing_score" in pac.columns:
-            trajectories["pacing"] = pac["pacing_score"].astype(float).tolist()
-        if trajectories:
-            arcs = analyze_arcs(trajectories, book_id=job.book_id)
+        sent_units = _sentences_from_parquet(paths["text"])
+        sentiment_df = _load_analysis_frame(paths["analysis"], "sentiment")
+        emotion_df = _load_analysis_frame(paths["analysis"], "emotions")
+        pacing_df = _load_analysis_frame(paths["analysis"], "pacing")
+        syntax_df = _prefer_frame(
+            _load_analysis_frame(paths["analysis"], "syntax"),
+            _load_analysis_frame(paths["analysis"], "pos"),
+        )
+        dialogue_df = _load_analysis_frame(paths["analysis"], "dialogue")
+        if sent_units and any(
+            df is not None and not df.empty
+            for df in (sentiment_df, emotion_df, pacing_df, syntax_df, dialogue_df)
+        ):
+            arcs = analyze_arcs(
+                sent_units,
+                sentiment=sentiment_df,
+                emotion=emotion_df,
+                pacing=pacing_df,
+                syntax=syntax_df,
+                dialogue=dialogue_df,
+                book_id=job.book_id,
+            )
             write_json(paths["analysis"] / "arcs.json", _jsonable(arcs))
     except Exception as exc:  # noqa: BLE001
         logger.warning("Arc analysis skipped: %s", exc)
@@ -1302,6 +1758,36 @@ def handle_book_profile(*, job, config, layout, device, ctx, **_kwargs) -> Stage
         meta_path = paths["analysis"] / f"{stem}_meta.json"
         if meta_path.exists():
             findings[stem] = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    # Written reports (written.py) read several analyses straight off the
+    # findings blob rather than off `tables`; wire them in explicitly so the
+    # primary paths (not just parquet-table fallbacks) have data.
+    if arcs:
+        findings["arcs"] = arcs
+    if analyses.get("fingerprint") is not None:
+        findings["fingerprint"] = analyses["fingerprint"]
+    rhythm = _structural_rhythm_findings(paths["analysis"])
+    if rhythm:
+        findings["structural_rhythm"] = rhythm
+    motifs_json = analyses.get("motifs")
+    if isinstance(motifs_json, dict) and isinstance(motifs_json.get("motifs"), list):
+        findings["motifs"] = motifs_json["motifs"]
+    elif isinstance(motifs_json, list):
+        findings["motifs"] = motifs_json
+    semantic_drift_path = paths["analysis"] / "semantic_drift.json"
+    if semantic_drift_path.exists():
+        try:
+            findings["semantic_drift"] = json.loads(semantic_drift_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            pass
+    cross_signal = _cross_signal_findings(paths["analysis"])
+    if cross_signal:
+        findings["cross_signal_findings"] = cross_signal
+    disabled, limitations = _disabled_analyses_and_limitations(paths["analysis"])
+    if disabled:
+        findings["disabled_analyses"] = disabled
+    if limitations:
+        findings["limitations"] = limitations
 
     write_json(paths["analysis"] / "book_profile.json", _jsonable(profile))
     write_json(paths["analysis"] / "findings.json", _jsonable(findings))
@@ -1415,21 +1901,297 @@ def _load_all_analyses(analysis_dir: Path) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- corpus handlers
 
+# Length-sensitive; excluded from the cross-book stylistic axis (MATTR is
+# retained in its place). See TopicModeler/fingerprint docs for rationale.
+_FINGERPRINT_EXCLUDE_DIMS = frozenset({"lexical_ttr"})
+
+# Universal POS tagset, used to build a fixed-length POS-proportion slice of
+# the lexical comparison vector (zero-filled when a tag never occurred).
+_CANONICAL_POS_TAGS = (
+    "ADJ", "ADP", "ADV", "AUX", "CCONJ", "DET", "INTJ", "NOUN",
+    "NUM", "PART", "PRON", "PROPN", "PUNCT", "SCONJ", "SYM", "VERB", "X",
+)
+
+# Per-book document cap for the shared corpus topic fit. A fixed cap (not a
+# proportional share) so one long book cannot dominate the fit and short
+# books simply contribute everything they have.
+_CORPUS_TOPIC_MAX_CHAPTER_DOCS = 80
+_CORPUS_TOPIC_MAX_SENTENCE_DOCS = 300
+
+
+def _fingerprint_dims_for_book(analysis_dir: Path) -> dict[str, float] | None:
+    """Load a book's stylistic fingerprint as a name→value dict.
+
+    Reads the ``dimensions`` list persisted by ``analyze_fingerprint``
+    (``[{dimension, value, source, documentation, available, kind}, ...]``).
+    Unavailable/non-finite dimensions and :data:`_FINGERPRINT_EXCLUDE_DIMS`
+    are omitted (not coerced to 0) so cross-book alignment happens by name
+    with real gaps, not fabricated values.
+    """
+    fp_path = analysis_dir / "fingerprint.json"
+    if not fp_path.exists():
+        return None
+    try:
+        fp = json.loads(fp_path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    dims = fp.get("dimensions")
+    if not isinstance(dims, list):
+        return None
+    out: dict[str, float] = {}
+    for d in dims:
+        if not isinstance(d, dict):
+            continue
+        name = d.get("dimension") or d.get("name")
+        if not name or name in _FINGERPRINT_EXCLUDE_DIMS:
+            continue
+        value = d.get("value")
+        if value is None:
+            continue
+        try:
+            fv = float(value)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(fv):
+            continue
+        out[str(name)] = fv
+    return out or None
+
+
+def _lexical_vector_for_book(analysis_dir: Path) -> dict[str, float] | None:
+    """Fixed-vocabulary function-word + POS-proportion vector for one book.
+
+    Function-word shares come from ``lexical_function_words.parquet``
+    (fixed vocabulary: :data:`book_analyzer.analysis.lexical.FUNCTION_WORDS`).
+    POS proportions come from ``pos_book.parquet`` over the canonical
+    universal tagset. Both are zero-filled for words/tags that legitimately
+    never occurred (a real measurement), not left NaN. Returns ``None`` only
+    when neither artifact exists at all for this book.
+    """
+    from book_analyzer.analysis.lexical import FUNCTION_WORDS
+
+    vec: dict[str, float] = {f"fw_{w}": 0.0 for w in sorted(FUNCTION_WORDS)}
+    for tag in _CANONICAL_POS_TAGS:
+        vec[f"pos_{tag}"] = 0.0
+    have_any = False
+
+    fw_path = analysis_dir / "lexical_function_words.parquet"
+    if fw_path.exists():
+        try:
+            fw = read_parquet(fw_path)
+        except Exception:  # noqa: BLE001
+            fw = None
+        if fw is not None and not fw.empty and "function_word" in fw.columns and "proportion" in fw.columns:
+            for _, row in fw.iterrows():
+                key = f"fw_{row['function_word']}"
+                if key in vec:
+                    vec[key] = float(row["proportion"])
+            have_any = True
+
+    pos_path = analysis_dir / "pos_book.parquet"
+    if pos_path.exists():
+        try:
+            pos_book = read_parquet(pos_path)
+        except Exception:  # noqa: BLE001
+            pos_book = None
+        if pos_book is not None and not pos_book.empty:
+            row = pos_book.iloc[0]
+            for tag in _CANONICAL_POS_TAGS:
+                col = f"pos_{tag}_prop"
+                if col in row.index and pd.notna(row[col]):
+                    vec[f"pos_{tag}"] = float(row[col])
+            have_any = True
+
+    return vec if have_any else None
+
+
+def _axis_availability(matrices: dict[str, pd.DataFrame]) -> dict[str, dict[str, int]]:
+    """Count off-diagonal pairs with a real (non-NaN) score per resemblance axis."""
+    out: dict[str, dict[str, int]] = {}
+    for name, mat in matrices.items():
+        if not isinstance(mat, pd.DataFrame) or mat.empty:
+            out[name] = {"n_pairs_available": 0, "n_pairs_total": 0}
+            continue
+        n = len(mat.index)
+        total = n * (n - 1) // 2
+        avail = 0
+        if n > 1:
+            arr = mat.to_numpy(dtype=np.float64)
+            iu = np.triu_indices(n, k=1)
+            avail = int(np.isfinite(arr[iu]).sum())
+        out[name] = {"n_pairs_available": avail, "n_pairs_total": total}
+    return out
+
+
+def _stratified_sample_indices(n: int, k: int) -> list[int]:
+    """Evenly spaced indices across ``range(n)`` spanning the whole document arc.
+
+    Equal per-book *caps* (not proportional sampling) are the point: every
+    book is limited to at most ``k`` documents regardless of length, so one
+    long book cannot dominate a shared corpus-level fit. Short books simply
+    contribute everything they have.
+    """
+    if k <= 0 or n <= 0:
+        return []
+    if n <= k:
+        return list(range(n))
+    seen: set[int] = set()
+    out: list[int] = []
+    for p in np.linspace(0, n - 1, num=k):
+        i = int(round(p))
+        if i not in seen:
+            seen.add(i)
+            out.append(i)
+    return out
+
+
+def _aligned_embeddings(embeddings_dir: Path, level: str, ids: Sequence[str]) -> np.ndarray | None:
+    """Look up precomputed ``{level}_embeddings.npy`` rows for *ids*, in order.
+
+    Returns ``None`` (never a partially-filled array) when the embeddings or
+    index are missing, malformed, or any requested id cannot be resolved —
+    callers should fall back to text-based topic fitting in that case.
+    """
+    emb_path = embeddings_dir / f"{level}_embeddings.npy"
+    idx_path = embeddings_dir / "embedding_index.parquet"
+    if not ids or not emb_path.exists() or not idx_path.exists():
+        return None
+    try:
+        arr = np.load(emb_path)
+        idx_df = read_parquet(idx_path)
+    except Exception:  # noqa: BLE001
+        return None
+    if idx_df is None or idx_df.empty or "level" not in idx_df.columns:
+        return None
+    idx_df = idx_df[idx_df["level"] == level]
+    if idx_df.empty or "row" not in idx_df.columns or "id" not in idx_df.columns:
+        return None
+    row_by_id = {str(r): int(row) for r, row in zip(idx_df["id"], idx_df["row"])}
+    rows: list[int] = []
+    for doc_id in ids:
+        r = row_by_id.get(doc_id)
+        if r is None or r >= arr.shape[0]:
+            return None
+        rows.append(r)
+    try:
+        return arr[rows]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _corpus_topic_docs_for_book(
+    book_id: str, paths: dict[str, Path]
+) -> tuple[list[dict[str, Any]], np.ndarray | None, dict[str, Any]]:
+    """Sample chapter (preferred) or sentence documents for the shared topic fit.
+
+    Chapters are preferred because they are coherent, human-authored units;
+    when a book has fewer than two usable chapters, falls back to a
+    stratified sentence sample so very short/malformed books still
+    contribute something. Returns ``(docs, aligned_embeddings_or_none,
+    sampling_info)``; *sampling_info* feeds ``corpus_topic_model_meta.json``.
+    """
+    chapters = [c for c in _chapters_from_parquet(paths["text"]) if (c.get("text") or "").strip()]
+    if len(chapters) >= 2:
+        idx = _stratified_sample_indices(len(chapters), _CORPUS_TOPIC_MAX_CHAPTER_DOCS)
+        sampled = [chapters[i] for i in idx]
+        docs = [
+            {
+                "doc_id": f"{book_id}::chapter::{c.get('chapter_id')}",
+                "text": c.get("text") or "",
+                "book_id": book_id,
+            }
+            for c in sampled
+        ]
+        emb = _aligned_embeddings(
+            paths["embeddings"], "chapter", [str(c.get("chapter_id")) for c in sampled]
+        )
+        return docs, emb, {
+            "book_id": book_id,
+            "sampling_unit": "chapter",
+            "n_available": len(chapters),
+            "n_sampled": len(sampled),
+            "embeddings_used": emb is not None,
+        }
+
+    sentences = [s for s in _sentences_from_parquet(paths["text"]) if (s.get("text") or "").strip()]
+    if not sentences:
+        return [], None, {
+            "book_id": book_id,
+            "sampling_unit": "none",
+            "n_available": 0,
+            "n_sampled": 0,
+            "embeddings_used": False,
+        }
+    idx = _stratified_sample_indices(len(sentences), _CORPUS_TOPIC_MAX_SENTENCE_DOCS)
+    sampled = [sentences[i] for i in idx]
+    docs = [
+        {
+            "doc_id": f"{book_id}::sentence::{s.get('sentence_id')}",
+            "text": s.get("text") or "",
+            "book_id": book_id,
+        }
+        for s in sampled
+    ]
+    emb = _aligned_embeddings(
+        paths["embeddings"], "sentence", [str(s.get("sentence_id")) for s in sampled]
+    )
+    return docs, emb, {
+        "book_id": book_id,
+        "sampling_unit": "sentence",
+        "n_available": len(sentences),
+        "n_sampled": len(sampled),
+        "embeddings_used": emb is not None,
+    }
+
 
 def handle_corpus_compare(*, job, config, layout, device, ctx, books=None, **_kwargs) -> StageResult:
     try:
-        from book_analyzer.corpus.compare import book_features_from_artifacts, compare_corpus
+        from book_analyzer.corpus.compare import (
+            book_features_from_artifacts,
+            compare_corpus,
+            zscore_by_name,
+        )
     except ImportError as exc:
         return _corpus_result(
             StageName.CORPUS_COMPARE.value,
             "skipped",
             f"compare unavailable: {exc}",
         )
-    import numpy as np
+
+    book_list = list(books or [])
+    corpus_dir = layout.corpus_dir
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+
+    # Pass 1: raw fingerprint dims per book, so z-scoring below is aligned by
+    # *name* across the whole corpus (not by position on whichever book's
+    # dims happened to be enumerated first).
+    raw_fp_by_book: dict[str, dict[str, float]] = {}
+    for b in book_list:
+        dims = _fingerprint_dims_for_book(_book_paths(layout, b.book_id)["analysis"])
+        if dims:
+            raw_fp_by_book[b.book_id] = dims
+    fp_names, normalized_fp_by_book = (
+        zscore_by_name(raw_fp_by_book) if raw_fp_by_book else ([], {})
+    )
+
+    # Shared topic histograms (if the corpus_topics stage produced one).
+    topic_hist_df = None
+    topic_hist_path = corpus_dir / "topic_histograms.parquet"
+    if topic_hist_path.exists():
+        try:
+            topic_hist_df = read_parquet(topic_hist_path)
+        except Exception:  # noqa: BLE001
+            topic_hist_df = None
+    topic_cols = (
+        [c for c in topic_hist_df.columns if c.startswith("topic_")]
+        if isinstance(topic_hist_df, pd.DataFrame)
+        else []
+    )
 
     features = []
     fingerprint_rows = []
-    for b in books or []:
+    fingerprint_norm_rows = []
+    for b in book_list:
         paths = _book_paths(layout, b.book_id)
         n_words = 0
         n_sent = 0
@@ -1446,30 +2208,14 @@ def handle_corpus_compare(*, job, config, layout, device, ctx, books=None, **_kw
         if emb_path.exists():
             emb = np.load(emb_path).reshape(-1)
 
-        fp_vec = None
-        fp_path = paths["analysis"] / "fingerprint.json"
-        if fp_path.exists():
-            fp = json.loads(fp_path.read_text(encoding="utf-8"))
-            if isinstance(fp.get("dimensions"), list):
-                fp_vec = np.asarray(
-                    [float(d.get("value") or 0.0) for d in fp["dimensions"] if isinstance(d, dict)],
-                    dtype=float,
-                )
-            elif isinstance(fp.get("vector"), list) and fp["vector"] and isinstance(fp["vector"][0], dict):
-                fp_vec = np.asarray(
-                    [float(d.get("value") or d.get("scaled_sqrt") or 0.0) for d in fp["vector"]],
-                    dtype=float,
-                )
-            elif isinstance(fp.get("vector"), list):
-                fp_vec = np.asarray([float(v or 0.0) for v in fp["vector"]], dtype=float)
-            fingerprint_rows.append(
-                {
-                    "book_id": b.book_id,
-                    **{
-                        f"d{i}": float(v)
-                        for i, v in enumerate(fp_vec if fp_vec is not None else [])
-                    },
-                }
+        raw_dims = raw_fp_by_book.get(b.book_id)
+        norm_vec = normalized_fp_by_book.get(b.book_id)
+        fp_vec = np.asarray(norm_vec, dtype=np.float64) if norm_vec is not None else None
+        if raw_dims:
+            fingerprint_rows.append({"book_id": b.book_id, **{f"fp_{k}": v for k, v in raw_dims.items()}})
+        if norm_vec is not None and fp_names:
+            fingerprint_norm_rows.append(
+                {"book_id": b.book_id, **{f"fp_{k}": float(v) for k, v in zip(fp_names, norm_vec)}}
             )
 
         emotion_series = None
@@ -1482,21 +2228,31 @@ def handle_corpus_compare(*, job, config, layout, device, ctx, books=None, **_kw
         if pac is not None and "pacing_score" in pac.columns:
             pacing_series = pac["pacing_score"].astype(float).tolist()
 
+        lexical_vec = _lexical_vector_for_book(paths["analysis"])
+
+        topic_shares = None
+        if isinstance(topic_hist_df, pd.DataFrame) and topic_cols:
+            row = topic_hist_df[topic_hist_df["book_id"].astype(str) == str(b.book_id)]
+            if not row.empty:
+                r = row.iloc[0]
+                topic_shares = {c: (float(r[c]) if pd.notna(r[c]) else 0.0) for c in topic_cols}
+
         features.append(
             book_features_from_artifacts(
                 b.book_id,
                 embedding=emb,
                 fingerprint=fp_vec,
+                fingerprint_dim_names=fp_names if fp_vec is not None else None,
+                topic_shares=topic_shares,
                 emotion_series=emotion_series,
                 pacing_series=pacing_series,
+                lexical=lexical_vec,
                 n_words=n_words,
                 n_sentences=n_sent,
             )
         )
 
     result = compare_corpus(features)
-    corpus = layout.corpus_dir
-    corpus.mkdir(parents=True, exist_ok=True)
     comparisons = result.get("comparisons") if isinstance(result, dict) else result.comparisons
     if isinstance(comparisons, pd.DataFrame) and not comparisons.empty:
         cmp = comparisons.copy()
@@ -1507,28 +2263,52 @@ def handle_corpus_compare(*, job, config, layout, device, ctx, books=None, **_kw
                     if isinstance(v, (dict, list))
                     else v
                 )
-        write_parquet(corpus / "book_comparisons.parquet", cmp)
+        write_parquet(corpus_dir / "book_comparisons.parquet", cmp)
     else:
-        write_parquet(corpus / "book_comparisons.parquet", pd.DataFrame())
+        write_parquet(corpus_dir / "book_comparisons.parquet", pd.DataFrame())
+
     if fingerprint_rows:
-        write_parquet(corpus / "book_fingerprints.parquet", pd.DataFrame(fingerprint_rows))
+        write_parquet(corpus_dir / "book_fingerprints.parquet", pd.DataFrame(fingerprint_rows))
     else:
-        write_parquet(corpus / "book_fingerprints.parquet", pd.DataFrame(columns=["book_id"]))
+        write_parquet(corpus_dir / "book_fingerprints.parquet", pd.DataFrame(columns=["book_id"]))
+    if fingerprint_norm_rows:
+        write_parquet(corpus_dir / "fingerprint_normalized.parquet", pd.DataFrame(fingerprint_norm_rows))
+    else:
+        write_parquet(corpus_dir / "fingerprint_normalized.parquet", pd.DataFrame(columns=["book_id"]))
+
     clusters = result.get("clusters") if isinstance(result, dict) else result.clusters
     outliers = result.get("outliers") if isinstance(result, dict) else result.outliers
     neighbors = result.get("nearest_neighbors") if isinstance(result, dict) else result.nearest_neighbors
-    write_json(corpus / "clusters.json", _jsonable(clusters))
-    write_json(corpus / "outliers.json", _jsonable(outliers))
-    write_json(corpus / "nearest_neighbors.json", _jsonable(neighbors))
-    meta = result.get("meta") if isinstance(result, dict) else result.to_meta()
-    write_json(corpus / "compare_meta.json", _jsonable(meta))
-    sim_dir = corpus / "similarity_matrices"
-    sim_dir.mkdir(parents=True, exist_ok=True)
+    write_json(corpus_dir / "clusters.json", _jsonable(clusters))
+    write_json(corpus_dir / "outliers.json", _jsonable(outliers))
+    write_json(corpus_dir / "nearest_neighbors.json", _jsonable(neighbors))
+
     matrices = (
         result.get("similarity_matrices") or result.get("similarity") or {}
         if isinstance(result, dict)
         else (result.similarity_matrices or {})
     )
+    meta = result.get("meta") if isinstance(result, dict) else result.to_meta()
+    if isinstance(meta, dict):
+        meta["axis_availability"] = _axis_availability(matrices)
+        meta["fingerprint_normalization"] = {
+            "excluded_dimensions": sorted(_FINGERPRINT_EXCLUDE_DIMS),
+            "reason": (
+                "Length-sensitive dimensions are excluded from the stylistic axis; "
+                "lexical_mattr (length-resistant) is used in place of raw lexical_ttr."
+            ),
+            "method": (
+                "Each named dimension is z-scored across books that reported it "
+                "(sklearn StandardScaler); dimensions unavailable for a book stay "
+                "NaN rather than 0, and the cosine comparison only uses dims both "
+                "books actually have (pairwise-complete)."
+            ),
+            "dimension_names": fp_names,
+        }
+    write_json(corpus_dir / "compare_meta.json", _jsonable(meta))
+
+    sim_dir = corpus_dir / "similarity_matrices"
+    sim_dir.mkdir(parents=True, exist_ok=True)
     for name, matrix in matrices.items():
         if isinstance(matrix, pd.DataFrame):
             write_parquet(sim_dir / f"{name}.parquet", matrix)
@@ -1536,34 +2316,231 @@ def handle_corpus_compare(*, job, config, layout, device, ctx, books=None, **_kw
         StageName.CORPUS_COMPARE.value,
         "success",
         f"compared {len(features)} books",
-        {"comparisons": str(corpus / "book_comparisons.parquet")},
+        {"comparisons": str(corpus_dir / "book_comparisons.parquet")},
     )
 
 
 def handle_corpus_topics(*, job, config, layout, device, ctx, books=None, **_kwargs) -> StageResult:
-    corpus = layout.corpus_dir
-    corpus.mkdir(parents=True, exist_ok=True)
-    rows = []
-    for b in books or []:
-        meta_path = layout.book_analysis_dir(b.book_id) / "topics_meta.json"
-        if meta_path.exists():
-            data = json.loads(meta_path.read_text(encoding="utf-8"))
-            flat = {"book_id": b.book_id}
-            for k, v in data.items():
-                if isinstance(v, (dict, list)):
-                    flat[k] = json.dumps(_jsonable(v), ensure_ascii=False)
-                else:
-                    flat[k] = v
-            rows.append(flat)
+    """Fit ONE shared corpus-level topic model so per-book topic ids are comparable.
+
+    Samples chapter documents (preferred) or a stratified sentence sample per
+    book under an equal per-book cap, fits :meth:`TopicModeler.fit_corpus` on
+    the pooled documents (each carrying its ``book_id``), then aggregates the
+    resulting assignments back into a per-book share vector over the *same*
+    shared topic catalog — so a 3-chapter novella and an 80-chapter epic get
+    directly comparable, equal-length topic histograms.
+    """
+    from book_analyzer.analysis.topics import TopicModeler, prevalence_by_chapter
+
+    corpus_dir = layout.corpus_dir
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    book_list = list(books or [])
+
+    all_docs: list[dict[str, Any]] = []
+    all_embeddings: list[np.ndarray] = []
+    embeddings_usable = True
+    sampling_info: list[dict[str, Any]] = []
+
+    for b in book_list:
+        paths = _book_paths(layout, b.book_id)
+        docs, emb, info = _corpus_topic_docs_for_book(b.book_id, paths)
+        sampling_info.append(info)
+        if not docs:
+            continue
+        if emb is not None and emb.shape[0] == len(docs):
+            all_embeddings.append(np.asarray(emb, dtype=np.float64))
+        else:
+            embeddings_usable = False
+        all_docs.extend(docs)
+
+    n_books_with_docs = sum(1 for info in sampling_info if info.get("n_sampled"))
     artifacts: dict[str, str] = {}
-    write_parquet(corpus / "topic_comparisons.parquet", pd.DataFrame(rows))
-    artifacts["topics"] = str(corpus / "topic_comparisons.parquet")
-    return _corpus_result(
-        StageName.CORPUS_TOPICS.value,
-        "success",
-        f"topic comparisons for {len(rows)} books",
-        artifacts,
+
+    def _write_unavailable(reason: str, status: str = "unavailable") -> StageResult:
+        write_json(
+            corpus_dir / "corpus_topics.json",
+            {"available": False, "backend": None, "reason": reason, "topics": []},
+        )
+        write_parquet(corpus_dir / "topic_histograms.parquet", pd.DataFrame(columns=["book_id"]))
+        write_parquet(
+            corpus_dir / "topic_comparisons.parquet",
+            pd.DataFrame(columns=["book_a", "book_b", "topic_overlap"]),
+        )
+        write_json(
+            corpus_dir / "corpus_topic_model_meta.json",
+            {
+                "available": False,
+                "backend": None,
+                "reason": reason,
+                "n_docs": len(all_docs),
+                "n_books_total": len(book_list),
+                "n_books_with_docs": n_books_with_docs,
+                "per_book_sampling": sampling_info,
+                "limitations": [reason],
+            },
+        )
+        artifacts["corpus_topics"] = str(corpus_dir / "corpus_topics.json")
+        return _corpus_result(StageName.CORPUS_TOPICS.value, status, reason, artifacts)
+
+    if n_books_with_docs < 2 or len(all_docs) < 2:
+        return _write_unavailable(
+            f"too few books with sampleable text ({n_books_with_docs}) for a shared corpus topic model"
+        )
+
+    embeddings_array: np.ndarray | None = None
+    if embeddings_usable and all_embeddings:
+        try:
+            candidate = np.concatenate(all_embeddings, axis=0)
+            if candidate.shape[0] == len(all_docs):
+                embeddings_array = candidate
+        except Exception:  # noqa: BLE001
+            embeddings_array = None
+
+    modeler = TopicModeler(
+        backend=config.models.topic_backend,
+        config=config.topics,
+        embedding_model_name=config.models.embedding if embeddings_array is not None else None,
     )
+    docs_df = pd.DataFrame(all_docs)
+    topic_result = modeler.fit_corpus(
+        docs_df,
+        embeddings=embeddings_array,
+        text_key="text",
+        id_key="doc_id",
+        chapter_key="book_id",
+    )
+
+    catalog = [t.to_dict() for t in topic_result.topics]
+    topic_ids = sorted(t.topic_id for t in topic_result.topics)
+    book_ids_in_fit = sorted({d["book_id"] for d in all_docs})
+
+    if not topic_ids:
+        reason = topic_result.reason or "topic model produced no confident topics for this sample"
+        write_json(
+            corpus_dir / "corpus_topics.json",
+            {"available": topic_result.available, "backend": topic_result.backend, "reason": reason, "topics": []},
+        )
+        write_parquet(
+            corpus_dir / "topic_histograms.parquet", pd.DataFrame({"book_id": book_ids_in_fit})
+        )
+        write_parquet(
+            corpus_dir / "topic_comparisons.parquet",
+            pd.DataFrame(columns=["book_a", "book_b", "topic_overlap"]),
+        )
+        write_json(
+            corpus_dir / "corpus_topic_model_meta.json",
+            {
+                "available": topic_result.available,
+                "backend": topic_result.backend,
+                "n_topics": 0,
+                "n_docs": len(all_docs),
+                "n_books_total": len(book_list),
+                "n_books_with_docs": n_books_with_docs,
+                "per_book_sampling": sampling_info,
+                "reason": reason,
+                "limitations": [reason],
+            },
+        )
+        artifacts["corpus_topics"] = str(corpus_dir / "corpus_topics.json")
+        status = "unavailable" if not topic_result.available else "partial"
+        return _corpus_result(StageName.CORPUS_TOPICS.value, status, reason, artifacts)
+
+    # Aggregate assignments back to a per-book share vector in the shared
+    # topic space. ``chapter_key="book_id"`` above means the assignment
+    # frame's "chapter_id" column already holds each doc's book_id, so the
+    # existing per-chapter prevalence aggregation doubles as per-book
+    # aggregation here — no separate transform-new-docs path needed.
+    prevalence = prevalence_by_chapter(topic_result.assignments)
+    prevalence = prevalence.rename(columns={"chapter_id": "book_id"})
+    prevalence = prevalence[prevalence["topic_id"] >= 0].copy()
+
+    topic_cols = [f"topic_{tid}" for tid in topic_ids]
+    if not prevalence.empty:
+        wide = prevalence.pivot_table(index="book_id", columns="topic_id", values="share", fill_value=0.0)
+    else:
+        wide = pd.DataFrame(index=pd.Index([], name="book_id"))
+    wide = wide.reindex(index=book_ids_in_fit, columns=topic_ids, fill_value=0.0)
+    wide.columns = topic_cols
+    wide = wide.reset_index()
+    write_parquet(corpus_dir / "topic_histograms.parquet", wide)
+
+    write_json(
+        corpus_dir / "corpus_topics.json",
+        {
+            "available": True,
+            "backend": topic_result.backend,
+            "n_topics": len(catalog),
+            "topics": catalog,
+        },
+    )
+
+    # Real book-vs-book topic overlap (Bhattacharyya coefficient over the
+    # shared-space share vectors) — kept under the legacy filename, but now
+    # backed by the actual shared model instead of a per-book meta dump.
+    overlap_rows = []
+    for i in range(len(book_ids_in_fit)):
+        for j in range(i + 1, len(book_ids_in_fit)):
+            a_id, b_id = book_ids_in_fit[i], book_ids_in_fit[j]
+            va = wide.loc[wide["book_id"] == a_id, topic_cols].to_numpy(dtype=np.float64).ravel()
+            vb = wide.loc[wide["book_id"] == b_id, topic_cols].to_numpy(dtype=np.float64).ravel()
+            overlap = float(np.sum(np.sqrt(np.clip(va, 0, None) * np.clip(vb, 0, None))))
+            overlap_rows.append({"book_a": a_id, "book_b": b_id, "topic_overlap": overlap})
+    write_parquet(
+        corpus_dir / "topic_comparisons.parquet",
+        pd.DataFrame(overlap_rows, columns=["book_a", "book_b", "topic_overlap"]),
+    )
+
+    limitations = []
+    if embeddings_array is None:
+        limitations.append(
+            "chapter/sentence embeddings were unavailable or inconsistent across the "
+            "sampled documents; fell back to TF-IDF features for the shared fit"
+        )
+    skipped_books = [info["book_id"] for info in sampling_info if not info.get("n_sampled")]
+    if skipped_books:
+        limitations.append(f"no sampleable chapter/sentence text for: {', '.join(skipped_books)}")
+    if topic_result.meta.get("weak_evidence") or topic_result.meta.get("short_input"):
+        limitations.append(topic_result.reason or "weak evidence for confident topics")
+
+    write_json(
+        corpus_dir / "corpus_topic_model_meta.json",
+        {
+            "available": True,
+            "backend": topic_result.backend,
+            "n_topics": len(catalog),
+            "n_docs": len(all_docs),
+            "n_books_total": len(book_list),
+            "n_books_with_docs": n_books_with_docs,
+            "books_without_docs": skipped_books,
+            "per_book_sampling": sampling_info,
+            "sampling_strategy": (
+                f"Chapter documents preferred (cap {_CORPUS_TOPIC_MAX_CHAPTER_DOCS}/book, evenly "
+                "spaced across the book so the whole arc is represented); books without "
+                f"usable chapters fall back to a stratified sentence sample (cap "
+                f"{_CORPUS_TOPIC_MAX_SENTENCE_DOCS}/book). The cap is the same for every book "
+                "regardless of length so one long book cannot dominate the shared fit, and "
+                "short books simply contribute everything they have."
+            ),
+            "limitations": limitations,
+            "reason": topic_result.reason,
+        },
+    )
+
+    artifacts.update(
+        {
+            "corpus_topics": str(corpus_dir / "corpus_topics.json"),
+            "topic_histograms": str(corpus_dir / "topic_histograms.parquet"),
+            "topic_comparisons": str(corpus_dir / "topic_comparisons.parquet"),
+        }
+    )
+    status = "partial" if limitations else "success"
+    message = (
+        f"shared corpus topic model fit on {len(all_docs)} docs across "
+        f"{n_books_with_docs} books ({len(catalog)} topics)"
+    )
+    if limitations:
+        message = f"{message}; limitations: {'; '.join(limitations)}"
+    return _corpus_result(StageName.CORPUS_TOPICS.value, status, message, artifacts)
 
 
 def handle_catalog(*, job, config, layout, device, ctx, books=None, **_kwargs) -> StageResult:
@@ -1657,7 +2634,14 @@ def handle_corpus_report(*, job, config, layout, device, ctx, books=None, **_kwa
                 corpus_payload[key] = read_parquet(path)
             except Exception:  # noqa: BLE001
                 pass
-    for name in ("clusters.json", "outliers.json", "nearest_neighbors.json", "patterns.json", "duplicates.json"):
+    for name in (
+        "clusters.json",
+        "outliers.json",
+        "nearest_neighbors.json",
+        "patterns.json",
+        "duplicates.json",
+        "compare_meta.json",
+    ):
         path = corpus_dir / name
         if path.exists():
             try:

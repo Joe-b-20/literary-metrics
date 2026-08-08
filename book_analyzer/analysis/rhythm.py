@@ -71,6 +71,7 @@ def analyze_rhythm(
         "paragraph_length": base["paragraph_length"].astype(float).values,
     }
 
+    missing_signals: list[str] = []
     for name, src, col in [
         ("dialogue", dialogue, "dialogue_word_ratio"),
         ("sentiment", sentiment, "compound"),
@@ -90,11 +91,18 @@ def analyze_rhythm(
         else:
             signals[name] = np.zeros(len(base))
             base[name] = 0.0
+            missing_signals.append(name)
 
     # Smooth signals for trajectory display; cycle detection uses raw (see below).
     smoothed = {
         k: rolling_mean(v.tolist(), window=window) for k, v in signals.items()
     }
+    # A missing auxiliary is zero-filled above (so the trajectory/chapter-shape
+    # columns still exist for inspection), but a constant-zero placeholder is
+    # not a real signal — counting it in n_signals or averaging its (zero)
+    # volatility into global_volatility_mean would understate how volatile the
+    # book's actually-measured signals are.
+    available_signal_names = [k for k in smoothed if k not in missing_signals]
 
     cycles = _detect_cycles(
         signals,
@@ -112,15 +120,18 @@ def analyze_rhythm(
         [
             {
                 "book_id": book_id,
-                "n_signals": len(smoothed),
+                "n_signals": len(available_signal_names),
                 "n_cycle_candidates": int(len(cycles)),
                 "n_buildup_release": int(len(buildup_release)),
                 "n_dense_sparse_alternations": int(len(dense_sparse)),
                 "n_irregular_sections": int(len(irregular)),
                 "symmetry_score": symmetry.get("score"),
-                "global_volatility_mean": float(
-                    np.mean([volatility(v.tolist()) for v in smoothed.values()])
+                "global_volatility_mean": (
+                    float(np.mean([volatility(smoothed[k].tolist()) for k in available_signal_names]))
+                    if available_signal_names
+                    else 0.0
                 ),
+                "missing_signals": missing_signals,
                 "kind": "measurement",
                 "caution": CAUTION,
             }
@@ -141,9 +152,10 @@ def analyze_rhythm(
         "profile": profile,
         "meta": {
             "kind": "measurement",
-            "status": "ok",
+            "status": "partial" if missing_signals else "ok",
             "book_id": book_id,
             "window": window,
+            "missing_signals": missing_signals,
             "caution": CAUTION,
             "interpretation_note": CAUTION,
         },

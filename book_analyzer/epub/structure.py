@@ -33,7 +33,7 @@ _CHAPTER_HEADING_RE = re.compile(
     # Require "ch." or "ch " — never bare "ch" glued to letters ("Child").
     rf"|ch\.\s*([0-9]+|{_WORD_NUMBER_BODY})"
     rf"|ch\s+([0-9]+|{_WORD_NUMBER_BODY})"
-    r"|(book|part)\s+([0-9ivxlcdm]+)"
+    r"|(book|part|stave)\s+([0-9ivxlcdm]+)"
     r"|prologue|epilogue|introduction|afterword|interlude|appendix"
     r"|前言|章节|第\s*[0-9一二三四五六七八九十百千]+\s*章"
     r")\b",
@@ -134,6 +134,16 @@ _CHAPTER_KINDS = {
     StructuralKind.INTERLUDE,
 }
 
+# Nav/NCX labels for illustration lists and individual plates/figures. These
+# are a strong navigational signal but never mark a *chapter* boundary — in
+# Gutenberg-style EPUBs a "List of Illustrations" nav cluster often points
+# straight into the middle of a chapter file (next to where the image is
+# inserted), and naively anchor-splitting on them fragments the chapter.
+_ILLUSTRATION_LABEL_RE = re.compile(
+    r"^(?:list\s+of\s+)?(?:illustrations?|figures?|plates?|frontispiece)\b",
+    re.IGNORECASE,
+)
+
 # Minimum non-heading body chars for a split piece to become a chapter candidate.
 # Title-only TOC stubs have body_chars == 0 after the heading is excluded; any real
 # paragraph (even short fixture prose) should clear this bar for nav-titled files.
@@ -147,8 +157,15 @@ _NAV_BODY_RICH_CHARS = 400
 # Minimum body chars for an anchor-delimited fragment to become a chapter
 # candidate. Anchors are a strong navigational signal (an author/toolchain
 # explicitly pointed at this exact spot), so the bar is lower than the
-# heading-split minimum, but still high enough to skip stray empty anchors.
+# heading-split minimum, but still high enough to skip stray empty anchors —
+# as long as the anchor's own label reads like a real chapter/section title.
 _MIN_ANCHOR_SPLIT_BODY_CHARS = 20
+# Anchors whose label does NOT look like a chapter/numbered-section title
+# (e.g. bare crossheads, illustration captions that slipped past the label
+# filter) need much more body text before we trust them as chapter
+# boundaries — small unlabeled fragments are far more likely to be
+# navigational noise than real chapters.
+_MIN_ANCHOR_SPLIT_BODY_CHARS_UNLABELED = 500
 _ANCHOR_SPLIT_CONFIDENCE = 0.75
 
 _KIND_FROM_LABEL = [
@@ -346,6 +363,17 @@ def _titles_for_href(nav_by_href: dict[str, list[NavPoint]], href: str) -> list[
     return titles
 
 
+def _looks_like_illustration_label(label: str | None) -> bool:
+    """True for nav/NCX labels naming an illustration list or plate/figure.
+
+    These are real navigational targets but never chapter boundaries — see
+    ``_ILLUSTRATION_LABEL_RE`` for the motivating Gutenberg-EPUB shape.
+    """
+    if not label:
+        return False
+    return bool(_ILLUSTRATION_LABEL_RE.match(label.strip()))
+
+
 def _anchor_points_for_href(
     nav_by_href: dict[str, list[NavPoint]], href: str
 ) -> list[NavPoint]:
@@ -356,12 +384,17 @@ def _anchor_points_for_href(
     collapsed rather than double-counted as separate split boundaries).
     Uses the same href resolution as :func:`_titles_for_href` so path-prefix
     mismatches cannot attach titles while silently dropping anchors.
+    Illustration/figure/plate nav labels are excluded entirely — they are
+    never chapter boundaries and would otherwise fragment the chapter they
+    point into (see ``_looks_like_illustration_label``).
     """
     pts = _nav_points_for_href(nav_by_href, href)
     seen: set[str] = set()
     ordered: list[NavPoint] = []
     for pt in pts:
         if not pt.anchor:
+            continue
+        if _looks_like_illustration_label(pt.label):
             continue
         anchor = unquote(pt.anchor)
         if anchor in seen:
@@ -413,6 +446,10 @@ def _looks_like_numbered_section(text: str) -> bool:
         return False
     # Bare chapter numbers used as nav labels ("1", "12") or roman ("I", "II").
     if re.fullmatch(r"[0-9]{1,4}", stripped):
+        return True
+    # Bracketed episode/section numerals ("[ 1 ]", "[1]", "[ 18 ]") — used by
+    # e.g. Ulysses episodes instead of "Chapter N" headings.
+    if re.fullmatch(r"\[\s*[0-9]{1,4}\s*\]", stripped):
         return True
     if _is_roman_numeral(stripped) and len(stripped) <= 15:
         # Chapter romans are uppercase ("I", "II"); lowercase "i"/"c"/"l" are footnotes.
@@ -745,6 +782,72 @@ def _anchor_split_pieces(
         return None
     ordered.sort(key=lambda pair: pair[1])
 
+    def _is_strong_chapter_label(title: str | None) -> bool:
+        """Explicit chapter/numbered cues only — deliberately excludes the
+        bare ALL-CAPS heuristic, which also matches short crossheads
+        (e.g. Ulysses' "Aeolus" headlines) that must not get the relaxed
+        body-length bar meant for real chapter titles."""
+        return bool(title) and (
+            bool(_CHAPTER_HEADING_RE.match(title)) or _looks_like_numbered_section(title)
+        )
+
+    # When a document has both real chapter anchors (Stave I, Chapter N, …)
+    # and caption-like illustration/crosshead anchors, keep ONLY the strong
+    # chapter labels as split points. Otherwise illustration captions
+    # ("Marley's Ghost", "Scrooge's Third Visitor") fragment literary body
+    # into orphan neutral sections (Christmas Carol / Ulysses failure mode).
+    strong_ordered = [
+        (pt, idx)
+        for pt, idx in ordered
+        if _is_strong_chapter_label(
+            _sanitize_section_title(pt.label) or (pt.label.strip() if pt.label else None)
+        )
+    ]
+    if len(strong_ordered) >= 2:
+        ordered = strong_ordered
+    elif len(ordered) >= 3 and len(strong_ordered) < 2:
+        # Zero or one real chapter label among many anchors → illustration /
+        # crosshead cluster. Fall back to heading-based / file-level splitting
+        # rather than inventing fake chapter boundaries from captions.
+        logger.debug(
+            "Rejecting anchor split for %s: only %d strong chapter label(s) "
+            "among %d anchors (illustration/crosshead-dominated)",
+            bundle.spine_item.href,
+            len(strong_ordered),
+            len(ordered),
+        )
+        return None
+
+    # Precompute each candidate chunk's body size and whether its own label
+    # reads like a real chapter/section title. This lets us both (a) require
+    # more body text before trusting an unlabeled anchor as a chapter, and
+    # (b) detect the "many tiny anchor fragments clustered around one huge
+    # remainder" shape that crosshead/illustration anchors produce, and bail
+    # out to heading-based / file-level splitting instead of inventing fake
+    # chapters.
+    chunk_info: list[tuple[str | None, int]] = []
+    for pos, (pt, start) in enumerate(ordered):
+        end = ordered[pos + 1][1] if pos + 1 < len(ordered) else len(blocks)
+        chunk = blocks[start:end]
+        title = _sanitize_section_title(pt.label) or (pt.label.strip() if pt.label else None)
+        chunk_info.append((title, _body_char_count(chunk)))
+
+    tiny_unlabeled = sum(
+        1
+        for title, body_chars in chunk_info
+        if body_chars < _MIN_ANCHOR_SPLIT_BODY_CHARS_UNLABELED
+        and not _is_strong_chapter_label(title)
+    )
+    if len(chunk_info) >= 4 and tiny_unlabeled >= max(3, int(len(chunk_info) * 0.6)):
+        logger.debug(
+            "Rejecting anchor split for %s: %d/%d fragments are tiny and "
+            "unlabeled (illustration/crosshead-like anchor cluster)",
+            bundle.spine_item.href,
+            tiny_unlabeled,
+            len(chunk_info),
+        )
+        return None
+
     pieces: list[RawSectionDraft] = []
     first_idx = ordered[0][1]
     if first_idx > 0 and any(b.text.strip() for b in blocks[:first_idx]):
@@ -770,7 +873,12 @@ def _anchor_split_pieces(
         title = _sanitize_section_title(pt.label) or (pt.label.strip() if pt.label else None)
         kind = _kind_from_title(title) if title else StructuralKind.CHAPTER
         body_chars = _body_char_count(chunk)
-        is_ch = body_chars >= _MIN_ANCHOR_SPLIT_BODY_CHARS
+        min_chars = (
+            _MIN_ANCHOR_SPLIT_BODY_CHARS
+            if _is_strong_chapter_label(title)
+            else _MIN_ANCHOR_SPLIT_BODY_CHARS_UNLABELED
+        )
+        is_ch = body_chars >= min_chars
         pieces.append(
             RawSectionDraft(
                 index=0,
@@ -910,6 +1018,11 @@ def _split_documents(
             continue
 
         # Work on a shallow copy of the bundle whose blocks are the literary portion.
+        # Prefer non-license nav titles. If every nav title for this href is a
+        # license label (common when PG lists the license under the same file as
+        # the essay), do NOT fall back to those labels — that would title the
+        # literary body as "THE FULL PROJECT GUTENBERG LICENSE" and mark it
+        # back_matter, excluding the entire essay from analysis.
         literary_nav = [
             t
             for t in bundle.nav_titles
@@ -918,7 +1031,7 @@ def _split_documents(
         work = _DocBundle(
             spine_item=bundle.spine_item,
             extraction=dc_replace(bundle.extraction, blocks=blocks),
-            nav_titles=literary_nav or list(bundle.nav_titles),
+            nav_titles=literary_nav,
         )
 
         literary_pieces = _split_one_document(work, warnings, nav_by_href)

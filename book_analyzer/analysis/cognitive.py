@@ -131,10 +131,12 @@ def compute_cognitive_texture(
         sources["sentence_variability"] = "mechanical.n_words"
     else:
         fp_dims = _fingerprint_dims(analyses.get("fingerprint"))
-        if "sentence_length_mean" in fp_dims and "sentence_length_std" in fp_dims:
-            raw["sentence_variability"] = safe_divide(
-                fp_dims["sentence_length_std"], fp_dims["sentence_length_mean"] or 1.0
-            )
+        # analyze_fingerprint's dimension names are "mean_sentence_length" and
+        # "sentence_length_cv" (already std/mean), not "sentence_length_mean" /
+        # "sentence_length_std" — those belong to the unrelated compute_fingerprint
+        # variant and never appear in the pipeline's fingerprint.json.
+        if "sentence_length_cv" in fp_dims:
+            raw["sentence_variability"] = fp_dims["sentence_length_cv"]
             sources["sentence_variability"] = "fingerprint"
 
     emo_src = analyses.get("emotions")
@@ -411,25 +413,57 @@ def _bookish(obj: Any, keys: Sequence[str] = ("book", "book_summary")) -> pd.Dat
 
 
 def _fingerprint_dims(fp: Any) -> dict[str, float]:
+    """Flatten a fingerprint payload's dimensions/vector into ``{name: value}``.
+
+    The pipeline's ``analyze_fingerprint`` (fingerprint.py) stores each
+    dimension's name under the key ``"dimension"`` (matching the DataFrame
+    column name), not ``"name"``. ``fp["vector"]`` may be a JSON-serialized
+    DataFrame (list of ``{"dimension": ..., "value": ...}`` records) rather
+    than the ``{"names": [...], "values": [...]}`` shape used elsewhere.
+    """
     out: dict[str, float] = {}
     if not isinstance(fp, Mapping):
         return out
+
+    def _record_value(d: Any) -> tuple[str, float] | None:
+        if not isinstance(d, Mapping):
+            return None
+        name = d.get("dimension", d.get("name"))
+        value = d.get("value")
+        if name is None or value is None:
+            return None
+        try:
+            return str(name), float(value)
+        except (TypeError, ValueError):
+            return None
+
     dims = fp.get("dimensions")
     if isinstance(dims, list):
         for d in dims:
-            if isinstance(d, Mapping) and d.get("name") is not None and d.get("value") is not None:
-                try:
-                    out[str(d["name"])] = float(d["value"])
-                except (TypeError, ValueError):
-                    continue
+            rec = _record_value(d)
+            if rec is not None:
+                out[rec[0]] = rec[1]
     elif isinstance(dims, pd.DataFrame) and "dimension" in dims.columns and "value" in dims.columns:
         for _, row in dims.iterrows():
             if pd.notna(row["value"]):
                 out[str(row["dimension"])] = float(row["value"])
+
     vec = fp.get("vector")
     if isinstance(vec, Mapping) and "names" in vec and "values" in vec:
         for n, v in zip(vec["names"], vec["values"]):
-            out[str(n)] = float(v)
+            try:
+                out[str(n)] = float(v)
+            except (TypeError, ValueError):
+                continue
+    elif isinstance(vec, list):
+        for d in vec:
+            rec = _record_value(d)
+            if rec is not None:
+                out[rec[0]] = rec[1]
+    elif isinstance(vec, pd.DataFrame) and "dimension" in vec.columns and "value" in vec.columns:
+        for _, row in vec.iterrows():
+            if pd.notna(row["value"]):
+                out[str(row["dimension"])] = float(row["value"])
     return out
 
 
@@ -437,7 +471,14 @@ def _topic_mixture(topics: Any) -> float | None:
     if topics is None:
         return None
     if isinstance(topics, Mapping):
-        prev = topics.get("prevalence_by_chapter") or topics.get("prevalence")
+        # `or` on two candidates is unsafe once either side may be a real
+        # (non-empty) DataFrame — pandas raises on `DataFrame.__bool__`
+        # instead of picking the first truthy value, so this must stay an
+        # explicit None-check chain (this crashed every time a real
+        # prevalence/assignments frame was actually passed in).
+        prev = topics.get("prevalence_by_chapter")
+        if prev is None:
+            prev = topics.get("prevalence")
         if isinstance(prev, pd.DataFrame) and not prev.empty:
             if "topic_id" in prev.columns and "share" in prev.columns:
                 real = prev[prev["topic_id"].astype(int) >= 0]
@@ -449,7 +490,9 @@ def _topic_mixture(topics: Any) -> float | None:
             if share_cols:
                 vals = prev[share_cols].astype(float).mean().values
                 return float(entropy(vals))
-        assigns = topics.get("assignments") or topics.get("sentence")
+        assigns = topics.get("assignments")
+        if assigns is None:
+            assigns = topics.get("sentence")
         df = (
             assigns
             if isinstance(assigns, pd.DataFrame)

@@ -170,10 +170,15 @@ def generate_book_figures(
             fallback_df=_derive_volatility(T("sentiment"), T("emotions")),
         ),
         _trajectory(
-            T("entropy"),
+            # Prefer the persisted "emotion_entropy" column computed by emotion.py
+            # itself; there is no "entropy" table. Only fall back to re-deriving
+            # entropy from raw intensity/label columns (which would contaminate
+            # the figure by mixing intensity-scale columns in) when that column
+            # is absent.
+            T("emotions"),
             fig_id="emotional_entropy",
             title="Emotional entropy",
-            value_cols=("entropy", "emotion_entropy"),
+            value_cols=("emotion_entropy", "entropy"),
             smoothing_window=smoothing_window,
             include_smoothed=include_smoothed,
             plotly_js=plotly_js,
@@ -207,7 +212,7 @@ def generate_book_figures(
             T("syntax"),
             fig_id="syntax_complexity",
             title="Syntactic-complexity trajectory",
-            value_cols=("syntactic_complexity", "mean_dependency_depth", "clause_density"),
+            value_cols=("dep_tree_depth_mean", "clause_density"),
             smoothing_window=smoothing_window,
             include_smoothed=include_smoothed,
             plotly_js=plotly_js,
@@ -1370,7 +1375,7 @@ def _xray_overview(
         ("sentiment", ("compound", "sentiment", "sentiment_score"), COLORS["accent"]),
         ("pacing", ("pacing_score", "pacing"), COLORS["accent2"]),
         ("dialogue", ("dialogue_density", "dialogue_word_ratio", "dialogue_ratio"), COLORS["accent3"]),
-        ("syntax", ("syntactic_complexity", "mean_dependency_depth"), COLORS["series"][3]),
+        ("syntax", ("dep_tree_depth_mean", "clause_density"), COLORS["series"][3]),
         ("lexical_chapter_vocabulary", ("lexical_diversity", "ttr"), COLORS["series"][4]),
     ]
     traces: list[dict[str, Any]] = []

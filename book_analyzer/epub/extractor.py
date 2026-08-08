@@ -51,6 +51,12 @@ from book_analyzer.text.segment import SegmentContext, segment_paragraph
 
 logger = logging.getLogger(__name__)
 
+# Separator used to join paragraph ``text_preserved`` into a section's joined
+# text (see ``_blocks_to_paragraphs`` and ``extract_book``). Shared as a
+# constant so the running character cursor used for absolute paragraph/
+# sentence offsets always agrees with the actual join.
+_PARAGRAPH_JOIN_SEP = "\n\n"
+
 
 @dataclass
 class ExtractorConfig:
@@ -102,6 +108,7 @@ def extract_book(
     *,
     run_id: str | None = None,
     config: ExtractorConfig | None = None,
+    book_id: str | None = None,
 ) -> ExtractedBook:
     """Extract a single EPUB into preserved + analysis layers.
 
@@ -113,6 +120,10 @@ def extract_book(
         Optional run identifier; a new one is generated when omitted.
     config:
         Extraction behaviour controls.
+    book_id:
+        Optional stable book identifier. When provided, all section / paragraph /
+        sentence IDs are minted under this prefix (so they match the pipeline job
+        id). When omitted, an id is derived from path + content hash + title.
 
     Returns
     -------
@@ -146,6 +157,8 @@ def extract_book(
         parsed = parse_epub(epub_path)
         source_digest = file_hash(epub_path)
         metadata = _build_metadata(epub_path, parsed, source_digest)
+        if book_id:
+            metadata.book_id = book_id
         book_id = metadata.book_id
 
         documents = _extract_spine_documents(parsed, cfg)
@@ -215,8 +228,19 @@ def extract_book(
             excluded.extend(section_excluded)
 
             preserved_parts = [p.text_preserved for p in paragraphs]
-            text_preserved = "\n\n".join(preserved_parts)
+            text_preserved = _PARAGRAPH_JOIN_SEP.join(preserved_parts)
             norm = normalize_text(text_preserved, cfg.normalize_options)
+
+            offset_issue = _check_paragraph_offsets(section_id, text_preserved, paragraphs)
+            if offset_issue:
+                warnings.append(
+                    ExtractionWarning(
+                        code="paragraph_offset_mismatch",
+                        message=offset_issue,
+                        severity="warning",
+                        details={"section_id": section_id},
+                    )
+                )
 
             primary_href = draft.source_hrefs[0] if draft.source_hrefs else None
             primary_spine = draft.spine_indices[0] if draft.spine_indices else None
@@ -553,6 +577,35 @@ def _collect_repeated_headers(
     return bp.detect_repeated_headers(line_lists)
 
 
+def _check_paragraph_offsets(
+    section_id: str, text_preserved: str, paragraphs: list[Paragraph]
+) -> str | None:
+    """Cheap sanity check that paragraph ``char_start``/``char_end`` actually
+    locate the paragraph's text inside the section's joined ``text_preserved``.
+
+    Returns a short message describing the first mismatch found, or ``None``
+    when every paragraph's offsets round-trip correctly.
+    """
+    for para in paragraphs:
+        if para.char_start is None or para.char_end is None:
+            return (
+                f"section {section_id} paragraph {para.paragraph_id} is missing "
+                "char_start/char_end"
+            )
+        if para.char_end - para.char_start != len(para.text_preserved):
+            return (
+                f"section {section_id} paragraph {para.paragraph_id} char_end-char_start "
+                f"({para.char_end - para.char_start}) does not match text length "
+                f"({len(para.text_preserved)})"
+            )
+        if text_preserved[para.char_start : para.char_end] != para.text_preserved:
+            return (
+                f"section {section_id} paragraph {para.paragraph_id} offsets do not "
+                "locate its text within the section's joined text_preserved"
+            )
+    return None
+
+
 def _blocks_to_paragraphs(
     *,
     draft: RawSectionDraft,
@@ -589,7 +642,13 @@ def _blocks_to_paragraphs(
         para_index: int,
         included: bool,
         label: BoilerplateLabel,
+        char_start: int,
     ) -> Paragraph:
+        # ``char_start``/``char_end`` are absolute offsets into the section's
+        # reconstructed ``text_preserved`` (paragraphs joined with "\n\n" —
+        # see the join below and in ``extract_book``), not raw-HTML offsets;
+        # HTML markup doesn't survive extraction, so this is the most
+        # accurate absolute frame of reference available.
         para = segment_paragraph(
             block.text,
             index=para_index,
@@ -599,6 +658,8 @@ def _blocks_to_paragraphs(
             is_poetry=block.kind == "poetry",
             heading_level=block.heading_level,
             included_in_analysis=included,
+            char_start=char_start,
+            char_end=char_start + len(block.text),
         )
         para.boilerplate_label = label
         for sent in para.sentences:
@@ -614,7 +675,10 @@ def _blocks_to_paragraphs(
         return para
 
     para_index = 0
+    char_cursor = 0
     for block in draft.blocks:
+        block_char_start = char_cursor
+        char_cursor += len(block.text) + len(_PARAGRAPH_JOIN_SEP)
         classification = (
             bp.classify_text(
                 block.text,
@@ -702,6 +766,7 @@ def _blocks_to_paragraphs(
                     para_index=para_index,
                     included=False,
                     label=classification.label,
+                    char_start=block_char_start,
                 )
             )
             para_index += 1
@@ -716,6 +781,7 @@ def _blocks_to_paragraphs(
                     para_index=para_index,
                     included=False,
                     label=classification.label,
+                    char_start=block_char_start,
                 )
             )
             para_index += 1
@@ -727,6 +793,7 @@ def _blocks_to_paragraphs(
                 para_index=para_index,
                 included=True,
                 label=classification.label,
+                char_start=block_char_start,
             )
         )
         para_index += 1

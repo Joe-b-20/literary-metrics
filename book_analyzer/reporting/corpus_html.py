@@ -332,6 +332,28 @@ def build_corpus_report_context(
     else:
         patterns = as_records(patterns_raw)
 
+    # Only advertise resemblance axes that actually have real (non-NaN) data
+    # for at least one pair of books. Prefer compare_meta's explicit
+    # per-axis pair counts; fall back to the resemblance types actually
+    # present in the comparisons table (rows with no score were already
+    # dropped upstream, so presence there means real data too).
+    compare_meta = corpus.get("compare_meta")
+    axis_availability = (
+        compare_meta.get("axis_availability")
+        if isinstance(compare_meta, Mapping)
+        else None
+    )
+    if isinstance(axis_availability, Mapping) and axis_availability:
+        available_axis_keys = {
+            k
+            for k, v in axis_availability.items()
+            if isinstance(v, Mapping) and (v.get("n_pairs_available") or 0) > 0
+        }
+    elif not comparisons_df.empty and "resemblance_type" in comparisons_df.columns:
+        available_axis_keys = set(comparisons_df["resemblance_type"].astype(str).unique())
+    else:
+        available_axis_keys = set()
+
     figures = _corpus_figures(normalized, comparisons_df, fingerprints_df, clusters_raw)
 
     status_counts: dict[str, int] = {}
@@ -371,8 +393,11 @@ def build_corpus_report_context(
         "notable_pairs": notable_pairs,
         "patterns": patterns,
         "resemblance_guide": [
-            {"key": k, "label": v} for k, v in RESEMBLANCE_LABELS.items() if k != "composite"
+            {"key": k, "label": v}
+            for k, v in RESEMBLANCE_LABELS.items()
+            if k != "composite" and k in available_axis_keys
         ],
+        "axis_availability": axis_availability if isinstance(axis_availability, Mapping) else {},
         "comparisons_preview": [],
         "figures": figures,
         "generated_note": (

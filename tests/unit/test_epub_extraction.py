@@ -182,6 +182,35 @@ def test_paragraph_block_offsets() -> None:
         assert chunk.strip()
 
 
+def test_paragraph_and_sentence_offsets_absolute_within_section(
+    fixtures: dict[str, Path],
+) -> None:
+    """char_start/char_end must locate a paragraph's/sentence's own text inside
+    the parent section's reconstructed text_preserved (paragraphs joined with
+    "\n\n"), i.e. offsets are absolute within the section rather than relative
+    to each extracted HTML block."""
+    result = extract_book_or_raise(fixtures["normal_chapters"])
+    n_checked = 0
+    for section in result.book.sections:
+        for para in section.paragraphs:
+            assert para.char_start is not None
+            assert para.char_end is not None
+            assert para.char_end - para.char_start == len(para.text_preserved)
+            assert (
+                section.text_preserved[para.char_start : para.char_end]
+                == para.text_preserved
+            )
+            for sent in para.sentences:
+                assert sent.char_start is not None
+                assert sent.char_end is not None
+                assert (
+                    section.text_preserved[sent.char_start : sent.char_end]
+                    == sent.text_preserved
+                )
+                n_checked += 1
+    assert n_checked > 0
+
+
 # ---------------------------------------------------------------------------
 # Stable identifiers
 # ---------------------------------------------------------------------------

@@ -15,6 +15,7 @@ from typing import Any
 import pandas as pd
 
 from book_analyzer.analysis._common import normalize_units, tokenize_words
+from book_analyzer.analysis._provenance import package_versions
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +117,10 @@ def analyze_entities(
                 "status": "ok",
                 "book_id": book_id,
                 "parser": parser_meta,
+                "model_name": resolved_model,
+                "model_revision": parser_meta.get("model_version"),
+                "device": "cpu",
+                "package_versions": package_versions(["spacy"]),
                 "limitations": LIMITATIONS,
                 "confidence": "n/a",
             },
@@ -175,6 +180,11 @@ def analyze_entities(
             "book_id": book_id,
             "parser": parser_meta,
             "spacy_model": resolved_model,
+            "model_name": resolved_model,
+            "model_revision": parser_meta.get("model_version"),
+            "device": "cpu",
+            "package_versions": package_versions(["spacy"]),
+            "max_sentence_chars": max_sentence_chars,
             "limitations": LIMITATIONS,
             "confidence": (
                 "high for exact surface matches; moderate for title-stripped forms; "
