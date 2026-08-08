@@ -201,7 +201,11 @@ def test_acceptance_pipeline_end_to_end(tmp_path: Path, acceptance_fixtures: dic
     assert validation["books_with_reports"] == len(epubs)
     assert validation["issues"]["invalid_ids_or_joins"] == []
     assert validation["issues"]["missing_artifacts"] == []
-    assert validation["trust_ready"] is True, validation["trust_blockers"]
+    # Hard integrity must pass. Lightweight acceptance disables heavy models,
+    # so overall readiness may be ready_with_caveats rather than absolute ready.
+    assert validation["trust_blockers"] == []
+    readiness = (validation.get("readiness") or {}).get("overall")
+    assert readiness in {"ready", "ready_with_caveats"}, validation.get("readiness")
 
     # 6. Cached rerun: resume=True must not recompute the (unchanged) extract
     # stage for any book — every extract result should report "cached".
